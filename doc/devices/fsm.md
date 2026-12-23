@@ -5,6 +5,10 @@ Types and units: whatever its substages add up to — see [Typechecking](#typech
 For the usual steering stack that is
 `[T_MATRIX_UCHAR, U_COUNTS] -> [T_VECTOR, U_V]`.
 
+The docs and code comments mention some configs and tools under `contrib/` that
+are not in this repo. They are in the bench's
+[anyloop repo](https://github.com/leites-lev/anyloop), at the same paths.
+
 The whole fast steering mirror loop as one pipeline stage: sensor → controller →
 clamp → actuator, each an ordinary anyloop device that this one owns and runs.
 A config that spelled those out as four pipeline entries becomes a camera and

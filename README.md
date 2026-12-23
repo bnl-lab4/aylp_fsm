@@ -21,6 +21,10 @@ and can be used on their own:
 Per-device documentation is in [doc/devices](doc/devices); start with
 [fsm.md](doc/devices/fsm.md).
 
+The docs and code comments mention some configs and tools under `contrib/` that
+are not in this repo. They are in the bench's
+[anyloop repo](https://github.com/leites-lev/anyloop), at the same paths.
+
 
 libaylp dependency
 ------------------

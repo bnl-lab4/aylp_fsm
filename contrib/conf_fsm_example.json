@@ -2,7 +2,7 @@
 	"_comment": [
 		"anyloop:fsm -- the whole steering loop as one pipeline stage.",
 		"Runs on nothing but a synthetic source, so it needs no camera and",
-		"no DAC: `anyloop contrib/anyloop-examples/configurations/conf_fsm_example.json`.",
+		"no DAC: `anyloop contrib/conf_fsm_example.json`.",
 		"See doc/devices/fsm.md.",
 		"",
 		"This is the REPLAY shape: the source already supplies the [y,x]",
