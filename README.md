@@ -26,6 +26,28 @@ are not in this repo. They are in the bench's
 [anyloop repo](https://github.com/leites-lev/anyloop), at the same paths.
 
 
+Quick setup
+-----------
+
+On Ubuntu or Debian, download the setup file and run it:
+
+```sh
+wget https://raw.githubusercontent.com/bnl-lab4/aylp_fsm/main/setup/setup_aylp_fsm.sh
+bash setup_aylp_fsm.sh
+```
+
+It downloads this plug-in to `~/aylp-fsm-system/aylp_fsm` and opens a setup
+wizard. From an existing checkout, run `bash setup/setup_aylp_fsm.sh` instead.
+
+The wizard installs the plug-in alongside anyloop. Use an anyloop you already
+have, or let it download one from the
+[main repo](https://github.com/bnl-lab4/anyloop). Your anyloop's source is only
+read: everything built stays in this repo, and `run-anyloop.sh` starts it.
+
+For the full bench repo, with these devices already built in, use
+[leites-lev/anyloop](https://github.com/leites-lev/anyloop) instead.
+
+
 libaylp dependency
 ------------------
 
@@ -88,7 +110,7 @@ and which PCIe card drives it (writes `pcie.json`):
 bash choose_pcie.sh             # lists the connected cards
 ```
 
-`setup/setup_aylp_fsm.sh` asks for both in a setup window.
+`setup/setup_aylp_fsm.sh` asks for both in the setup wizard.
 
 
 Using it

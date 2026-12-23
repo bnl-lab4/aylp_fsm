@@ -12,3 +12,8 @@ __pycache__/
 /dac.json
 /dac.json.bak
 /pcie.json
+
+# made by setup/setup_aylp_fsm.sh
+/build-*
+/install
+/run-anyloop.sh
