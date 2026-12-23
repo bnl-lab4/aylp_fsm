@@ -39,6 +39,23 @@ one-time path because it scans and ranks the ROI; it is not representative of
 the steady-state loop delay and should be measured separately when fitting
 reacquisition behavior.
 
+## Jumps and dim beams
+
+Three failures found on 2026-12-23 by replaying recorded beams through a
+simulated mirror, now fixed and covered by `devices/center_of_mass_test.c`:
+
+- **Lost lock.** Gain is a free parameter, so empty background fits any keyframe
+  perfectly (gain zero). After a jump that took the beam off the samples the old
+  position was reported for good. A match must now have at least 30% of the
+  beam's light; a frame that a shutter cut still passes.
+- **Late jumps.** One update per frame lands short after a jump, which reads as
+  extra delay and falsified the PRBS delay test. A first update of 1 px or more
+  is now iterated to the end, and above 3 px the flux centroid is tried as a
+  starting point too. Ordinary motion still takes the single update, so its cost
+  is unchanged (about 70 us at 256x256); a 15 px jump costs about 95 us.
+- **Dim beams.** A beam too dim or featureless for a keyframe was held as if it
+  were lost. Its plain centroid is now used.
+
 ## Live-use status
 
 The registration implementation passes all eight Meson suites and the full

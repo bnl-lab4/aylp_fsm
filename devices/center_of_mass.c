@@ -751,6 +751,7 @@ static bool com_select_registration_samples(
 			bg+=data->registration_ref[y*w+x];n_bg++;
 		}
 	if(n_bg)bg/=n_bg;
+	data->registration_bg=bg;
 	// Second differences vanish on real linear structure but retain sensor
 	// noise. Their median supplies a pattern-independent noise estimate.
 	size_t noise[1021]={0},nn=0;
@@ -839,8 +840,13 @@ static bool com_install_registration_keyframe(
 	size_t org_y, size_t org_x, double abs_y, double abs_x
 ) {
 	size_t h=data->region_height,w=data->region_width;
-	for(size_t y=0;y<h;y++)for(size_t x=0;x<w;x++)
-		data->registration_ref[y*w+x]=img->data[(org_y+y)*img->tda+org_x+x];
+	double top=0;
+	for(size_t y=0;y<h;y++)for(size_t x=0;x<w;x++) {
+		double v=img->data[(org_y+y)*img->tda+org_x+x];
+		data->registration_ref[y*w+x]=v;
+		if(v>top)top=v;
+	}
+	data->registration_ref_peak=top;
 	data->registration_ref_y=abs_y;data->registration_ref_x=abs_x;
 	data->registration_y=0.0;data->registration_x=0.0;
 	return com_select_registration_samples(data);
@@ -881,21 +887,66 @@ static bool com_registration_anchor_centroid(
 	*cy=sy/s;*cx=sx/s;return true;
 }
 
+/** Steer on the plain centroid for a while before trying to register again.
+ * Choosing a keyframe scans and ranks the whole window, which holds the loop up
+ * for several frames, so wait longer after each failure. */
+static void com_registration_give_up(struct aylp_center_of_mass_data *data)
+{
+	data->registration_wait=data->registration_wait
+		? (size_t)fmin(1e6,8.0*data->registration_wait) : 1000;
+	data->registration_retry=data->registration_wait;
+}
+
+/** The background-free centroid, or the thresholded one that the caller already
+ * has when the beam touches the edge of the window. */
+static void com_plain_centroid(
+	struct aylp_center_of_mass_data *data, const gsl_matrix_uchar *img,
+	size_t org_y, size_t org_x, size_t h, size_t w, double *y, double *x
+) {
+	UNUSED(data);
+	double cy,cx;
+	if(com_registration_anchor_centroid(img,org_y,org_x,h,w,&cy,&cx)) {
+		*y=cy;*x=cx;
+	}
+}
+
+/** Pixels. A first update below COM_SMALL_STEP is ordinary motion and is enough
+ * by itself; otherwise iterate until an update is below COM_DONE. A first update
+ * above COM_JUMP means the beam jumped between two frames. */
+#define COM_SMALL_STEP 1.0
+#define COM_DONE 0.1
+#define COM_JUMP 3.0
+
+/** Fraction of the beam's light that a match must have. */
+#define COM_LEAST_LIGHT 0.3
+
+struct com_fit {
+	double y, x;		// displacement from the keyframe
+	double quality;		// fraction of samples that agree on it
+	double misfit;		// residual, in keyframe brightness
+	double first_step;	// length of the first update
+};
+
 /** Brightness-affine Lucas--Kanade translation against a fixed keyframe.
 * Gain and offset are fitted alongside y/x, so uniform illumination changes
 * cannot become position. The sparse grid bounds cost independently of beam
 * shape; the only requirement is nonzero spatial structure in both axes. */
-static bool com_register(
+static bool com_register_from(
 	struct aylp_center_of_mass_data *data, const gsl_matrix_uchar *img,
-	size_t org_y, size_t org_x
+	size_t org_y, size_t org_x, double start_y, double start_x,
+	unsigned char peak, struct com_fit *fit
 ) {
 	double d[4]={0};
-	double trial_y=data->registration_y,trial_x=data->registration_x;
+	double trial_y=start_y,trial_x=start_x;
 	size_t used=0;
 	double span=fmin(data->region_height,data->region_width);
-	// Re-linearize several times. Two updates were sufficient for broad smooth
-	// beams but attenuated known ±4-pixel motion on compact real patterns.
-	for(size_t iter=0;iter<1;iter++) {
+	// One update is enough for the motion between two frames of a steady loop,
+	// and then this loop ends after it: on a frame that a shutter cut, more
+	// updates only follow the cut. After a jump (a step or a kick of many
+	// pixels) one update lands short, which reads as extra delay, so carry on
+	// until the updates are small.
+	fit->first_step=0;
+	for(size_t iter=0;iter<8;iter++) {
 		double n[4][4]={{0}},r[4]={0};used=0;
 		for (size_t k=0;k<data->registration_n_samples;k++) {
 			size_t y=data->registration_sample_y[k],x=data->registration_sample_x[k];
@@ -915,7 +966,8 @@ static bool com_register(
 		if(used<16||!com_solve4(n,r,d)||!isfinite(d[0])||!isfinite(d[1])
 				||hypot(d[0],d[1])>span/8.0)return false;
 		trial_y+=d[0];trial_x+=d[1];
-		if(hypot(d[0],d[1])<0.01)break;
+		if(!iter)fit->first_step=hypot(d[0],d[1]);
+		if(fit->first_step<COM_SMALL_STEP||hypot(d[0],d[1])<COM_DONE)break;
 	}
 
 	// Median absolute residual estimates this frame's scale without a noise or
@@ -954,12 +1006,52 @@ static bool com_register(
 	com_normal_mirror(nn);
 	if(inliers<16||!com_solve4(nn,rr,dd)||!isfinite(dd[0])||!isfinite(dd[1])
 			||hypot(dd[0],dd[1])>span/16.0)return false;
-	data->registration_quality=(double)inliers/used;
-	// Commit atomically.  A rejected frame must not poison the starting point
-	// for the next one; this matters especially at the faster 112-pixel ROI,
-	// where one failed solve is followed by appreciably more real motion.
-	data->registration_y=trial_y+dd[0];
-	data->registration_x=trial_x+dd[1];
+	// Gain is a free parameter, so an empty patch of background fits any
+	// keyframe perfectly: gain zero, no residual, no motion. That is what the
+	// samples see once the beam has jumped off them, and the last position would
+	// be reported forever. The peak says how bright the beam really is now, and
+	// a pattern with next to none of that light is not the beam. Keep the limit
+	// low: a shutter that caught part of the beam also leaves only some of it.
+	double gain=1.0-d[2]-dd[2];	// the fit, plus its robust refinement
+	double bg=data->registration_bg;
+	double expected=(peak-bg)/fmax(1.0,data->registration_ref_peak-bg);
+	if(gain<COM_LEAST_LIGHT*fmin(1.0,expected))return false;
+	fit->y=trial_y+dd[0];
+	fit->x=trial_x+dd[1];
+	fit->quality=(double)inliers/used;
+	fit->misfit=data->registration_residual_scale/fmax(0.05,gain);
+	return true;
+}
+
+/** Follow the beam from its last position, or from the flux centroid if it has
+* jumped. Commits atomically: a rejected frame must not poison the starting point
+* for the next one, where one failed solve is followed by more real motion. */
+static bool com_register(
+	struct aylp_center_of_mass_data *data, const gsl_matrix_uchar *img,
+	size_t org_y, size_t org_x, unsigned char peak
+) {
+	struct com_fit near={0},far={0},*best=0;
+	if(com_register_from(data,img,org_y,org_x,data->registration_y,
+			data->registration_x,peak,&near))
+		best=&near;
+	// A large first update means the beam jumped, and then the fit nearest to
+	// the old position may be a neighbouring speckle. The flux centroid is
+	// less precise but has no such range limit, so try from there as well and
+	// keep whichever matches the keyframe better.
+	if(!best||near.first_step>COM_JUMP) {
+		double cy,cx;
+		if(com_registration_anchor_centroid(img,org_y,org_x,
+				data->region_height,data->region_width,&cy,&cx)
+		&&com_register_from(data,img,org_y,org_x,
+				cy-data->registration_ref_y,
+				cx-data->registration_ref_x,peak,&far)
+		&&(!best||far.misfit<near.misfit))
+			best=&far;
+	}
+	if(!best)return false;
+	data->registration_quality=best->quality;
+	data->registration_y=best->y;
+	data->registration_x=best->x;
 	return true;
 }
 
@@ -1164,7 +1256,13 @@ int center_of_mass_proc_track(struct aylp_device *self, struct aylp_state *state
 		com_update_ref(data, win_h);
 	double abs_y = s > 0.0 ? y/s : 0.0, abs_x = s > 0.0 ? x/s : 0.0;
 	if (beam && data->registration && !data->acquiring) {
-		if (!data->registration_ready) {
+		if (!data->registration_ready && data->registration_retry) {
+			// This beam cannot be registered (too dim or featureless), so
+			// steer on its plain centroid, and look again now and then.
+			data->registration_retry--;
+			com_plain_centroid(data,img,org_y,org_x,win_h,win_w,
+				&abs_y,&abs_x);
+		} else if (!data->registration_ready) {
 			// Start the absolute coordinate from the same background-invariant
 			// measurement used by the long-term tether. Otherwise a frame pedestal
 			// becomes a permanent initial offset that the tether later appears to
@@ -1176,9 +1274,17 @@ int center_of_mass_proc_track(struct aylp_device *self, struct aylp_state *state
 			}
 			data->registration_ready=com_install_registration_keyframe(
 				data,img,org_y,org_x,abs_y,abs_x);
-			if(!data->registration_ready) { why="registration"; beam=false; }
+			if(!data->registration_ready) {
+				com_registration_give_up(data);
+				if(!data->registration_warned) {
+					data->registration_warned=true;
+					log_warn("center_of_mass: this beam is too dim or "
+						"featureless for registration; using its plain "
+						"centroid instead");
+				}
+			}
 		} else {
-			if(!com_register(data,img,org_y,org_x)) {
+			if(!com_register(data,img,org_y,org_x,peak)) {
 				double reacquire_y,reacquire_x;
 				if(com_registration_anchor_centroid(img,org_y,org_x,
 						win_h,win_w,&reacquire_y,&reacquire_x)) {
@@ -1186,7 +1292,9 @@ int center_of_mass_proc_track(struct aylp_device *self, struct aylp_state *state
 					data->registration_rolls++;
 					data->registration_ready=com_install_registration_keyframe(
 						data,img,org_y,org_x,abs_y,abs_x);
-					if(!data->registration_ready){why="registration";beam=false;}
+					// abs is the plain centroid here, which is still good
+					if(!data->registration_ready)
+						com_registration_give_up(data);
 				} else {
 					why="registration";
 					beam=false;

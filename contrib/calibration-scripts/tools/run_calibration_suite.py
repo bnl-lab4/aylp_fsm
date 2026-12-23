@@ -999,20 +999,24 @@ def calibrate(opts, manifest, runner, output, pdfunite, hardware_pdf,
                 inputs.append(run_pdf)
                 if opts.dry_run:
                     continue
-                previous_mtime = (run_pdf.stat().st_mtime_ns
-                                  if run_pdf.exists() else None)
-                started = time.time_ns()
-                runner.anyloop(command)
-                if not run_pdf.is_file():
-                    raise SystemExit(f"{label} did not create {run_pdf}")
-                if previous_mtime is not None \
-                        and run_pdf.stat().st_mtime_ns == previous_mtime:
+                # anyloop writes the report only if the result passes its own
+                # quality checks. A vibrating beam can spoil one delay test, so
+                # repeat it with a stronger signal before giving up.
+                for strength in ((1, 1.5, 2) if amplitude is not None else (1,)):
+                    if strength > 1:
+                        print(f"[{label}] the result was not clear enough; repeating "
+                              f"at {strength * amplitude:g} V", flush=True)
+                        run_config = test_variant(config, run_pdf, strength * amplitude)
+                        temporary_configs.append(run_config)
+                        command = [*command[:-1], str(run_config)]
+                    before = (run_pdf.stat().st_mtime_ns if run_pdf.exists() else None)
+                    runner.anyloop(command)
+                    if run_pdf.is_file() and run_pdf.stat().st_mtime_ns != before:
+                        break
+                else:
                     raise SystemExit(
-                        f"{label} left the existing {run_pdf.name} unchanged; "
-                        "refusing to combine a stale report")
-                if run_pdf.stat().st_mtime_ns < started:
-                    raise SystemExit(
-                        f"{label} produced an unexpectedly old {run_pdf}")
+                        f"{label}: no clear result, so nothing was saved. The beam may "
+                        "vibrate, flicker or be too dim; the lines above say why")
                 if amplitudes:
                     delay, rate = read_prbs_delay(run_pdf)
                     delays.append((amplitude, delay))

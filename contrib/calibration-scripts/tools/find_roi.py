@@ -385,6 +385,80 @@ def beam_com(img):
     }
 
 
+def box_mean(img, size):
+    """Local mean over size x size pixels, without needing scipy."""
+    half = size // 2
+    total = np.pad(img.astype(np.float64), ((half + 1, half), (half + 1, half)),
+                   mode="edge").cumsum(0).cumsum(1)
+    return (total[size:, size:] - total[:-size, size:]
+            - total[size:, :-size] + total[:-size, :-size]) / size**2
+
+
+def whole_beam(img, reach=300):
+    """The beam as a whole: (x, y, half_width, half_height, found), or found
+    with found["valid"] False.
+
+    beam_com() finds the largest half-peak spot. A laser beam that has crossed
+    air or a fibre is speckled, and there that is just its brightest speckle: it
+    says where the beam is, but neither where its centre is nor how big it is.
+    This takes all the light around that spot. Half width and height are the
+    distances from the centre that contain 99% of it.
+    """
+    x, y, _, found = beam_com(img)
+    if not found["valid"]:
+        # The light of a speckled beam can be split so finely that no one spot
+        # passes. Blurred over a few pixels it is one spot again.
+        x, y, _, blurred = beam_com(box_mean(img, 9))
+        if not (blurred["valid"] and blurred["support"] >= 81 and blurred["snr"] >= 12
+                and blurred["peak_signal"] >= 1):
+            return 0.0, 0.0, 0.0, 0.0, found
+        found = {**found, "valid": True, "snr": blurred["snr"]}
+    top, left = max(0, int(y) - reach), max(0, int(x) - reach)
+    near = img[top:int(y) + reach + 1, left:int(x) + reach + 1].astype(np.float64)
+    light = box_mean(near, 5)
+    # Averaged over a few pixels first: the raw background is often a single
+    # value, which hides the faint texture that is really there.
+    light -= np.median(light)
+    noise = 1.4826 * np.median(np.abs(light))
+    # Everything clearly brighter than the background, as long as it hangs
+    # together with the spot: that leaves out hot pixels and distant reflections.
+    peak = light.max()
+    lit = light > max(0.03 * peak, 5 * noise, 0.15)
+    blocks = 8    # pixels: gaps between speckles smaller than this are bridged
+    rows, columns = (-(-size // blocks) for size in lit.shape)
+    coarse = np.zeros((rows, columns), bool)
+    ys, xs = np.nonzero(lit)
+    np.logical_or.at(coarse, (ys // blocks, xs // blocks), True)
+    joined = np.zeros_like(coarse)
+    todo = [(int(min(y - top, near.shape[0] - 1)) // blocks,
+             int(min(x - left, near.shape[1] - 1)) // blocks)]
+    joined[todo[0]] = True
+    while todo:
+        row, column = todo.pop()
+        for r in range(max(0, row - 1), min(rows, row + 2)):
+            for c in range(max(0, column - 1), min(columns, column + 2)):
+                if coarse[r, c] and not joined[r, c]:
+                    joined[r, c] = True
+                    todo.append((r, c))
+    mask = lit & joined.repeat(blocks, 0).repeat(blocks, 1)[:lit.shape[0], :lit.shape[1]]
+    weights = np.where(mask, np.maximum(light, 0), 0)
+    total = weights.sum()
+    if total <= 0:
+        return 0.0, 0.0, 0.0, 0.0, {**found, "valid": False}
+    result = []
+    for axis in (1, 0):    # x, then y
+        profile = weights.sum(axis=1 - axis)
+        place = np.arange(len(profile))
+        centre = (profile * place).sum() / total
+        distance = np.abs(place - centre)
+        order = np.argsort(distance)
+        within = np.cumsum(profile[order]) / total
+        result.append((centre, distance[order][np.searchsorted(within, 0.99)] + 1))
+    (cx, half_width), (cy, half_height) = result
+    return (left + float(cx), top + float(cy), float(half_width), float(half_height),
+            found)
+
+
 def align(v, a):
     """Nearest multiple of a."""
     return int(round(v / a)) * a
@@ -498,7 +572,8 @@ def main():
         path = capture(exposure, gain, camera, sensor, args.camera_index)
 
     img = read_frames(path)
-    bx, by, mx, detection = beam_com(img)
+    bx, by, _, _, detection = whole_beam(img)
+    mx = float(img.max())
     H, W = img.shape
     if args.write and not detection["valid"]:
         sys.exit(f"refusing --write: probe signal {detection['peak_signal']:.1f} "

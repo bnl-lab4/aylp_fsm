@@ -666,6 +666,76 @@ static void test_registration_translation_and_brightness(void)
 	gsl_matrix_uchar_free(c); free_com(&dev);
 }
 
+/** A speckled spot, as a laser beam looks after a fibre or a path through air,
+* at (cy, cx) on a flat background. scale sets its brightness. */
+static gsl_matrix_uchar *make_speckle(size_t n, double cy, double cx, double scale)
+{
+	gsl_matrix_uchar *m=gsl_matrix_uchar_alloc(n,n);
+	for(size_t y=0;y<n;y++)for(size_t x=0;x<n;x++) {
+		double v=0;
+		for(int k=0;k<14;k++) {	// fixed grains around the centre
+			double a=2.4*k,r=2.6*sqrt(k+0.3);
+			double gy=cy+r*sin(a),gx=cx+r*cos(a),w=1.3+0.25*(k%3);
+			double dy=y-gy,dx=x-gx;
+			v+=(0.45+0.11*(k*7%6))*exp(-(dy*dy+dx*dx)/(2*w*w));
+		}
+		m->data[y*m->tda+x]=(unsigned char)fmin(255,round(8+scale*v));
+	}
+	return m;
+}
+
+/** The beam can move many pixels between two frames: a calibration step, a kick.
+* It must be followed at once. This used to fail twice over: a fit of the
+* keyframe to empty background (gain zero, no residual) counted as perfect and
+* reported the old position for good, and a jump that did overlap took several
+* frames to be followed, which reads as extra loop delay. */
+static void test_registration_follows_jumps(void)
+{
+	current_test="registration_follows_jumps";
+	static const double at[][2]={{64,64},{64,89},{41,58},{64,64},{71,71},{64,64},
+		{90,90},{38,38},{64,64},{72,60},{58,70},{64,40}};
+	struct aylp_device dev;
+	CHECK(!make_com(&dev,"{\"track\":true,\"region_height\":\"auto\","
+		"\"region_width\":\"auto\",\"threshold\":\"auto\","
+		"\"min_peak\":\"auto\",\"init_y\":\"auto\","
+		"\"init_x\":\"auto\",\"registration\":true}"),"init failed");
+	double y0=0,x0=0;
+	for(size_t k=0;k<sizeof at/sizeof *at;k++) {
+		gsl_matrix_uchar *img=make_speckle(128,at[k][0],at[k][1],110);
+		double y,x;run_frame(&dev,img,&y,&x);
+		y=(y+1)*127/2;x=(x+1)*127/2;
+		if(!k){y0=y-at[0][0];x0=x-at[0][1];}
+		CHECK(hypot(y-y0-at[k][0],x-x0-at[k][1])<0.5,
+			"frame %zu: %.2f, %.2f instead of %.0f, %.0f",
+			k,y-y0,x-x0,at[k][0],at[k][1]);
+		gsl_matrix_uchar_free(img);
+	}
+	free_com(&dev);
+}
+
+/** A beam too dim to register must still be tracked, on its plain centroid.
+* It used to be held at the first position for good, as if it were lost. */
+static void test_dim_beam_without_registration(void)
+{
+	current_test="dim_beam_without_registration";
+	struct aylp_device dev;
+	CHECK(!make_com(&dev,"{\"track\":true,\"region_height\":\"auto\","
+		"\"region_width\":\"auto\",\"threshold\":\"auto\","
+		"\"min_peak\":\"auto\",\"init_y\":\"auto\","
+		"\"init_x\":\"auto\",\"registration\":true}"),"init failed");
+	double first=0,x=0;
+	for(int k=0;k<=20;k++) {
+		gsl_matrix_uchar *img=make_speckle(128,64,54+k,5);
+		double y;run_frame(&dev,img,&y,&x);
+		x=(x+1)*127/2;if(!k)first=x;
+		gsl_matrix_uchar_free(img);
+	}
+	struct aylp_center_of_mass_data *d=dev.device_data;
+	CHECK(!d->registration_ready,"this beam was meant to be too dim to register");
+	CHECK(fabs(x-first-20)<1.5,"moved %.2f px instead of 20",x-first);
+	free_com(&dev);
+}
+
 /** Exercise the same registration contract at the two camera ROI sizes used
  * by the steering configurations.  Accuracy is in pixels, so changing the
  * normalization denominator must not change the answer. */
@@ -1177,6 +1247,8 @@ int main(int argc, char **argv)
 	test_init_validation();
 	test_chopped_sequence();
 	test_registration_translation_and_brightness();
+	test_registration_follows_jumps();
+	test_dim_beam_without_registration();
 	test_registration_roi_sizes();
 	test_registration_rolling_shutter_only_improves();
 	test_registration_long_term_shape_drift();

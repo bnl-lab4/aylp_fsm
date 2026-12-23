@@ -108,6 +108,11 @@ struct aylp_center_of_mass_data {
 	double registration_condition;
 	bool registration_ready;
 	double registration_quality;
+	double registration_bg;		// the keyframe's background level
+	double registration_ref_peak;	// and its brightest pixel
+	size_t registration_retry;	// frames left on the plain centroid
+	size_t registration_wait;	// how many that was set to
+	bool registration_warned;
 	double registration_noise, registration_residual_scale;
 	size_t registration_rolls;
 	double registration_anchor_y[31], registration_anchor_x[31];
