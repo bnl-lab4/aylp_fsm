@@ -21,6 +21,7 @@ static int fake_ioctl(int fd, unsigned long request, ...);
 
 // not the bench's real one, which would change what is being tested
 #define PARPORT_DAC_HW_FILE "parport_dac_dual_test_hw.json"
+#define PARPORT_DAC_PCI_FILE "parport_dac_dual_test_pci.json"
 
 // the driver itself, with its system calls redirected
 #define open fake_open
@@ -263,12 +264,17 @@ static void test_parallel_update(const char *json, bool crc)
 	stop();
 }
 
-static void hw_file(const char *json)
+static void write_file(const char *path, const char *json)
 {
-	FILE *f = fopen(PARPORT_DAC_HW_FILE, "w");
+	FILE *f = fopen(path, "w");
 	assert(f);
 	assert(fputs(json, f) >= 0);
 	assert(!fclose(f));
+}
+
+static void hw_file(const char *json)
+{
+	write_file(PARPORT_DAC_HW_FILE, json);
 }
 
 // what the bench's run configs look like: nothing about the board
@@ -327,12 +333,50 @@ static void test_hw_file(void)
 	hw_file("{\"board\":");
 	rejects("{" RUN "}");
 
-	// no file: the old board, as before
-	assert(!remove(PARPORT_DAC_HW_FILE));
+	// a file that leaves the board out hasn't chosen one
+	hw_file("{\"delay_ns\":7}");
+	rejects("{" RUN "}");
+
+	// the 4-channel board, chosen in the file
+	hw_file("{\"board\":\"dac81404\"}");
+	board_reset();
+	assert(!start("{" RUN "}"));
+	assert(!is_dual((struct aylp_parport_dac_data *)dev.device_data));
+	parport_dac_fini(&dev);
+	json_object_put(dev.params);
+
+	// its reference setting mustn't get in the way of a pico-link config
+	hw_file("{\"board\":\"dac81404\",\"reference\":\"internal\"}");
+	board_reset();
+	assert(!start("{" RUN ",\"link\":\"pico\"}"));
+	parport_dac_fini(&dev);
+	json_object_put(dev.params);
+	rejects("{" RUN ",\"link\":\"pico\",\"reference\":\"internal\"}");
+
+	// the card's address comes from its own file, and a config still wins
+	write_file(PARPORT_DAC_PCI_FILE, "{\"pci\":\"0000:0a:00.2\"}");
 	board_reset();
 	assert(!start("{" RUN "}"));
 	d = dev.device_data;
-	assert(!is_dual(d) && !d->hw_file);
+	assert(!strcmp(d->pci, "0000:0a:00.2") && !is_dual(d));
+	parport_dac_fini(&dev);
+	json_object_put(dev.params);
+	board_reset();
+	assert(!start("{" RUN ",\"pci\":\"0000:0b:00.2\"}"));
+	d = dev.device_data;
+	assert(!strcmp(d->pci, "0000:0b:00.2"));
+	parport_dac_fini(&dev);
+	json_object_put(dev.params);
+	// without one, the backend that needs it refuses
+	assert(!remove(PARPORT_DAC_PCI_FILE));
+	rejects("{" RUN ",\"backend\":\"mmio\"}");
+
+	// no file and no board in the config: refuse. A board in the config is
+	// enough (every test after this one), and the pico link needs neither.
+	assert(!remove(PARPORT_DAC_HW_FILE));
+	rejects("{" RUN "}");
+	board_reset();
+	assert(!start("{" RUN ",\"link\":\"pico\"}"));
 	parport_dac_fini(&dev);
 	json_object_put(dev.params);
 }
@@ -341,6 +385,7 @@ int main(void)
 {
 	log_init(LOG_FATAL);
 	remove(PARPORT_DAC_HW_FILE);
+	remove(PARPORT_DAC_PCI_FILE);
 	test_hw_file();
 
 	test_parallel_update("{" DUAL "}", false);
@@ -453,14 +498,14 @@ int main(void)
 	stop();
 
 	rejects("{\"board\":\"dac81402\"}");
-	rejects("{\"reference\":\"ext\"}");
+	rejects("{\"board\":\"dac81404\",\"reference\":\"ext\"}");
 	rejects("{" DUAL ",\"channel\":[0,2]}");
 	rejects("{" DUAL ",\"channel\":[1,1]}");
 	rejects("{" DUAL ",\"lane_bits\":[2,2]}");
 	rejects("{" DUAL ",\"lane_bits\":[1,2]}");
 	rejects("{" DUAL ",\"sdin_bit\":1}");
 	rejects("{" DUAL ",\"link\":\"pico\"}");
-	rejects("{\"lane_bits\":[2,3]}");
+	rejects("{\"board\":\"dac81404\",\"lane_bits\":[2,3]}");
 
 	puts("parport_dac dual DAC81401 tests passed");
 	return 0;

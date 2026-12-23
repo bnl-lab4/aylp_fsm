@@ -11,7 +11,8 @@ loop's transport delay.
 It also drives our own **dual DAC81401 board** (two channels, written in
 parallel): set `board` to `"dual_dac81401"` and see
 [Dual DAC81401 board](#dual-dac81401-board). The rest of this page describes
-the DAC81404 EVM, which is the default.
+the DAC81404 EVM. You have to pick one: see
+[Choosing the DAC](#choosing-the-dac).
 
 Like `piplate_bridge`, one stage can drive several channels: pass arrays for
 `channel`/`index`/`scale`/`offset`/`range`/`start_delay` (any scalar is
@@ -382,37 +383,41 @@ What is different from the EVM:
 
 `contrib/conf_dual_dac81401_example.json` is a complete example.
 
-Hardware file: choosing the board once per bench
-------------------------------------------------
+Choosing the DAC
+----------------
 
-Which board is plugged in is a fact about the bench, so it doesn't have to be in
-every config. If `/etc/anyloop/parport_dac.json` exists, it supplies any
-hardware setting the pipeline config leaves out:
-
-```json
-{
-	"board": "dual_dac81401",
-	"reference": "external",
-	"lane_bits": [2, 3],
-	"crc": true
-}
-```
+The driver **won't start until you say which board is connected**. Do it once per
+bench, from the repo:
 
 ```sh
-sudo install -D -m 644 contrib/hardware/parport_dac.json /etc/anyloop/parport_dac.json
+bash choose_dac.sh 4channel     # DAC81404 EVM
+bash choose_dac.sh 2channel     # dual DAC81401 board
 ```
 
-  - **No file** means the DAC81404 EVM, as before. To go back to it, delete the
-    file.
-  - It takes the Board, Transport and Link params below, plus `crc` and
-    `verify`. The Outputs params (`channel`, `scale`, `range`, ...) and
+That writes `dac.json` in the root of the repo, which git ignores. Run it again
+after swapping boards; there is nothing to rebuild, and the run configs don't
+change. The templates are in `contrib/hardware`.
+
+The PCIe card works the same way. This lists the connected parallel cards and
+writes the address of the one you pick to `pcie.json`:
+
+```sh
+bash choose_pcie.sh
+```
+
+The setup script asks for both in one window.
+
+  - Both files can hold the Board, Transport and Link params below, plus `crc`
+    and `verify`. The Outputs params (`channel`, `scale`, `range`, ...) and
     `reset_at_init` stay in the pipeline config.
   - The **pipeline config wins** where both set something. If it names a
-    different `board`, the file's board-specific settings are ignored.
-  - A malformed file or an unknown key **stops init**, so that a typo can't
-    quietly select the wrong board.
-  - The board, the reference and whether the file was used are logged at every
-    start.
+    different `board`, the file's board-specific settings are ignored. A config
+    that names its `board` doesn't need the file.
+  - A malformed file or an unknown key **stops init**.
+  - The path is compiled in, so if you move the repo, rebuild. With both anyloop
+    and the aylp_fsm plug-in built, each driver reads the files of its own
+    repo; the error message names the right one.
+  - The board and the reference are logged at every start.
   - The standalone tools `dac_square` and `parport_pins` don't read it; they
     only know the EVM's wiring.
 
@@ -425,8 +430,8 @@ Parameters
 
 ### Board
 
-  - `board` (string) (optional)
-    - `"dac81404"` (default): the four-channel EVM. `"dual_dac81401"`: the
+  - `board` (string)
+    - Required for the `spi` link, here or in `dac.json`. `"dac81404"`: the four-channel EVM. `"dual_dac81401"`: the
       two-channel board, written in parallel. `spi` link only.
   - `reference` (string) (optional)
     - `"internal"` or `"external"`: whether the DAC's own 2.5 V reference or
@@ -451,8 +456,9 @@ Parameters
   - `backend` (string) (optional)
     - `"mmio"` (default) or `"ppdev"`.
   - `pci` (string) (optional)
-    - PCI slot of the parallel function (default `"0000:05:00.2"`). Find it
-      with `lspci -d 125b: -nn`.
+    - PCI slot of the parallel function, as in `"0000:05:00.2"`. Required for
+      the `mmio` backend, here or in `pcie.json` (see
+      [Choosing the DAC](#choosing-the-dac)).
   - `bar` (integer) (optional)
     - Memory BAR index holding the parallel port's registers (default 2).
   - `data_offset`, `status_offset`, `ctrl_offset` (integer) (optional)
@@ -760,7 +766,6 @@ the first 30 s while a coarse stage settles:
 {
  "uri": "anyloop:parport_dac",
  "params": {
-  "pci": "0000:05:00.2",
   "link": "spi",
   "channel": [0, 1],
   "index": [0, 1],
@@ -779,7 +784,6 @@ skew between them removed by a single SOFT-LDAC per iteration:
 {
  "uri": "anyloop:parport_dac",
  "params": {
-  "pci": "0000:05:00.2",
   "link": "spi",
   "channel": [0, 1],
   "index": [0, 1],

@@ -33,7 +33,6 @@ this:
 				},
 				"clamp": {"min": -0.4, "max": 0.4},
 				"actuator": {
-					"pci": "0000:05:00.2",
 					"channel": [0, 1], "index": [0, 1],
 					"scale": [0.9, -0.9], "range": "+-5"
 				}

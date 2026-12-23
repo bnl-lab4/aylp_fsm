@@ -1,0 +1,8 @@
+{
+	"_comment": [
+		"4-channel BP-DAC81404EVM. choose_dac.sh copies this to dac.json.",
+		"reference: internal when nothing is fitted on J16."
+	],
+	"board": "dac81404",
+	"reference": "internal"
+}

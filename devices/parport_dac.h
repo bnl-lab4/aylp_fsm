@@ -146,7 +146,7 @@ struct aylp_parport_dac_data {
 	bool sync_update;
 	bool reset_at_init;	// issue a DAC soft reset before configuring
 	bool probe;		// read the data register back to check the BAR
-	struct json_object *hw_file;	// parsed shared hardware file, or null
+	struct json_object *hw_files[2];	// parsed pcie.json, dac.json, or null
 	double t0;		// CLOCK_MONOTONIC of the first proc (s)
 	// CLOCK_MONOTONIC of the last DAC output update (ns, 0 = never), so
 	// SLASEH2A's 2.4 us tDACWAIT between updates can be enforced

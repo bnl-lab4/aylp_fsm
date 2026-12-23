@@ -1,0 +1,11 @@
+{
+	"_comment": [
+		"2-channel dual DAC81401 board. choose_dac.sh copies this to dac.json.",
+		"reference: external when jumper JP8 is fitted, internal when open.",
+		"lane_bits: data pin of [OUT1, OUT2], i.e. of [JP2, JP1]."
+	],
+	"board": "dual_dac81401",
+	"reference": "external",
+	"lane_bits": [2, 3],
+	"crc": true
+}

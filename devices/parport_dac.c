@@ -135,8 +135,8 @@
 // the BRIDGEplate it replaces. Use it to check wiring and frames, not to close
 // a loop. Nothing here touches interrupts or DMA.
 //
-// BOARDS: everything above describes board="dac81404", the BP-DAC81404EVM and
-// the default. board="dual_dac81401" is our own board (rev C, two
+// BOARDS: everything above describes board="dac81404", the BP-DAC81404EVM.
+// board="dual_dac81401" is our own board (rev C, two
 // single-channel DAC81401s, SLASEH4A). What differs:
 //   - SCLK (D0) and SYNC (D1) are shared by every DAC and each DAC has its own
 //     SDIN lane (D2..D7, picked by JP1/JP2). One frame carries a different
@@ -151,16 +151,20 @@
 // NOT YET RUN ON HARDWARE (written 2026-12-23): parport_dac_dual_test.c checks
 // it against a simulated pair of DACs only.
 //
-// HARDWARE FILE: which board is plugged in is a fact about the bench, not about
-// a run, so it doesn't have to be in every config. If
-// /etc/anyloop/parport_dac.json exists, it is one JSON object holding any of
-// the params below except the "outputs" ones, and it supplies whatever the
-// pipeline config leaves out. The pipeline config wins where both set a param;
-// if it names a different `board`, the file's board-specific settings are
-// dropped altogether. A file that is there but can't be used stops init.
+// HARDWARE FILES: which board is plugged in is a fact about the bench, not about
+// a run, so it doesn't have to be in every config; nor does the card's PCI
+// address. dac.json (written by choose_dac.sh) and pcie.json (by
+// choose_pcie.sh), in the root of the source tree this was built from and not
+// tracked by git, are JSON objects holding any of the params below except the
+// "outputs" ones, and supply whatever the pipeline config leaves out.
+// The pipeline config wins where both set a param; if it names a different
+// `board`, the file's board-specific settings are dropped altogether. A file
+// that can't be used stops init, and so does setting `board` (spi link) or
+// `pci` (mmio backend) in neither place: there is no default to guess wrong
+// with.
 //
 // Params (board):
-//   board     -- "dac81404" (default) or "dual_dac81401"
+//   board     -- "dac81404" or "dual_dac81401"; required on the spi link
 //   reference -- "internal" or "external": whether the DAC's own 2.5 V
 //                reference drives VREFIO or the board does. Must match the
 //                jumper: on the dual board JP8 fitted = external, JP8 open =
@@ -183,8 +187,8 @@
 //
 // Params (transport):
 //   backend   -- "mmio" (default) or "ppdev"
-//   pci       -- PCI slot of the parallel function (default "0000:05:00.2");
-//                check with `lspci -d 125b: -nn`
+//   pci       -- PCI slot of the parallel function, as in 0000:05:00.2.
+//                Required for mmio, here or in pcie.json
 //   bar       -- memory BAR index holding the SPP registers (default 2)
 //   data_offset, status_offset, ctrl_offset -- register offsets inside `bar`
 //                (defaults 0x280, 0x284, 0x288). The AX99100 does NOT use the
@@ -453,9 +457,15 @@
 // SLASEH2A tDACWAIT (tables 7-6, 7-7) and 8.3.3.1: "In both update modes, a
 // minimum wait time of 2.4 us is required between DAC output updates."
 #define DAC_UPDATE_WAIT_NS 2400
-// Bench-wide hardware settings, see HARDWARE FILE above
+// Bench-wide hardware settings, see HARDWARE FILES above
+#ifndef AYLP_SOURCE_DIR		// set by meson.build
+#define AYLP_SOURCE_DIR "."
+#endif
 #ifndef PARPORT_DAC_HW_FILE
-#define PARPORT_DAC_HW_FILE "/etc/anyloop/parport_dac.json"
+#define PARPORT_DAC_HW_FILE AYLP_SOURCE_DIR "/dac.json"
+#endif
+#ifndef PARPORT_DAC_PCI_FILE
+#define PARPORT_DAC_PCI_FILE AYLP_SOURCE_DIR "/pcie.json"
 #endif
 // seconds between throughput reports
 #define PARPORT_DAC_DIAG_PERIOD 5.0
@@ -1670,6 +1680,7 @@ struct param_vals {
 	struct json_object *delay_val, *range_val, *range_max_val;
 	struct json_object *lanes_val;
 	int ref_external, sdo_invert, fault_check;
+	bool board_given, pci_given;
 };
 
 /** Apply one JSON object of params. Called for the hardware file and then for
@@ -1703,6 +1714,7 @@ static int apply_params(struct aylp_parport_dac_data *data,
 			}
 		} else if (!strcmp(key, "board")) {
 			const char *s = json_object_get_string(val);
+			v->board_given = true;
 			if (s && !strcmp(s, "dac81404")) {
 				data->board =
 					AYLP_PARPORT_BOARD_DAC81404;
@@ -1738,6 +1750,7 @@ static int apply_params(struct aylp_parport_dac_data *data,
 			data->fault_status_bit =
 				(int)json_object_get_int64(val);
 		} else if (!strcmp(key, "pci")) {
+			v->pci_given = true;
 			xfree(data->pci);
 			data->pci = xstrdup(json_object_get_string(val));
 		} else if (!strcmp(key, "port")) {
@@ -1830,12 +1843,13 @@ static bool key_in(const char *key, const char *const *list)
 	return false;
 }
 
-/** Read PARPORT_DAC_HW_FILE, if there is one, and apply it. `params` is the
+/** Read one hardware file, if it is there, and apply it. `params` is the
 * pipeline config's, which gets applied afterwards. A file with a mistake in it
-* is an error, not a warning: falling back to the default board would drive a
-* bus nothing is listening to, without any sign of it. */
-static int load_hw_file(struct aylp_parport_dac_data *data,
-	struct json_object *params, struct param_vals *v)
+* is an error, not a warning: carrying on with the wrong board would drive a bus
+* nothing is listening to, without any sign of it. */
+static int load_hw_file(struct aylp_parport_dac_data *data, const char *path,
+	struct json_object **kept, struct json_object *params,
+	struct param_vals *v)
 {
 	// settings that only make sense for the board they were written for
 	static const char *const board_keys[] = {
@@ -1850,16 +1864,12 @@ static int load_hw_file(struct aylp_parport_dac_data *data,
 		"clk_ctrl_bit", "chan_ctrl_shift", "delay_ns", "flush_config",
 		NULL
 	};
-	if (access(PARPORT_DAC_HW_FILE, F_OK) && errno == ENOENT) {
-		log_info("parport_dac: no %s; hardware settings come from the "
-			"config alone", PARPORT_DAC_HW_FILE);
-		return 0;
-	}
-	struct json_object *file = json_object_from_file(PARPORT_DAC_HW_FILE);
-	data->hw_file = file;	// lane_bits is read from it later
+	if (access(path, F_OK) && errno == ENOENT) return 0;
+	struct json_object *file = json_object_from_file(path);
+	*kept = file;	// lane_bits is read from it later
 	if (!file || !json_object_is_type(file, json_type_object)) {
 		log_error("parport_dac: %s is unreadable or not a JSON object",
-			PARPORT_DAC_HW_FILE);
+			path);
 		return -1;
 	}
 	{
@@ -1870,7 +1880,7 @@ static int load_hw_file(struct aylp_parport_dac_data *data,
 				continue;
 			log_error("parport_dac: \"%s\" in %s is not a hardware "
 				"setting; per-run params belong in the "
-				"pipeline config", key, PARPORT_DAC_HW_FILE);
+				"pipeline config", key, path);
 			return -1;
 		}
 	}
@@ -1878,19 +1888,18 @@ static int load_hw_file(struct aylp_parport_dac_data *data,
 	struct json_object *run_board = NULL, *file_board = NULL;
 	json_object_object_get_ex(file, "board", &file_board);
 	if (params) json_object_object_get_ex(params, "board", &run_board);
-	const char *fb = file_board ? json_object_get_string(file_board)
-		: "dac81404";
-	const char *rb = run_board ? json_object_get_string(run_board) : fb;
+	const char *fb = file_board ? json_object_get_string(file_board) : NULL;
+	const char *rb = run_board ? json_object_get_string(run_board) : NULL;
 	if (fb && rb && strcmp(fb, rb)) {
 		log_warn("parport_dac: the config asks for board \"%s\" but %s "
 			"says \"%s\"; using the config's, and ignoring the "
 			"file's board-specific settings", rb,
-			PARPORT_DAC_HW_FILE, fb);
+			path, fb);
 		for (const char *const *k = board_keys; *k; k++)
 			json_object_object_del(file, *k);
 	} else {
 		log_info("parport_dac: hardware settings from %s",
-			PARPORT_DAC_HW_FILE);
+			path);
 	}
 	return apply_params(data, file, v);
 }
@@ -1904,7 +1913,7 @@ int parport_dac_init(struct aylp_device *self)
 
 	data->backend = AYLP_PARPORT_MMIO;
 	data->link = AYLP_PARPORT_LINK_SPI;
-	data->pci = xstrdup("0000:05:00.2");
+	data->pci = xstrdup("");
 	data->port = xstrdup("/dev/parport0");
 	data->bar = 2;
 	data->data_offset   = SPP_DATA_DEFAULT;
@@ -1939,8 +1948,31 @@ int parport_dac_init(struct aylp_device *self)
 	struct param_vals vals = {
 		.ref_external = -1, .sdo_invert = -1, .fault_check = -1,
 	};
-	if (load_hw_file(data, self->params, &vals)) return -1;
+	if (load_hw_file(data, PARPORT_DAC_PCI_FILE, &data->hw_files[0],
+		self->params, &vals)
+	|| load_hw_file(data, PARPORT_DAC_HW_FILE, &data->hw_files[1],
+		self->params, &vals))
+		return -1;
 	if (self->params && apply_params(data, self->params, &vals)) return -1;
+	// the pico bridge owns the DAC, so there the board doesn't matter
+	if (!vals.board_given && data->link == AYLP_PARPORT_LINK_SPI) {
+		log_error("Choose a DAC. Run:\n"
+			"    bash %s/choose_dac.sh 4channel\n"
+			"or\n"
+			"    bash %s/choose_dac.sh 2channel\n"
+			"to create %s (not tracked by git).\n"
+			"Run either script to change between DACs.",
+			AYLP_SOURCE_DIR, AYLP_SOURCE_DIR, PARPORT_DAC_HW_FILE);
+		return -1;
+	}
+	if (!vals.pci_given && data->backend == AYLP_PARPORT_MMIO) {
+		log_error("Choose a PCIe card. Run:\n"
+			"    bash %s/choose_pcie.sh\n"
+			"to create %s (not tracked by git).\n"
+			"Run it again to change cards.",
+			AYLP_SOURCE_DIR, PARPORT_DAC_PCI_FILE);
+		return -1;
+	}
 
 	bool dual = is_dual(data);
 	int max_channel = 3;
@@ -2000,7 +2032,12 @@ int parport_dac_init(struct aylp_device *self)
 		if (data->sdin_bit < 0) data->sdin_bit = 1;
 		if (data->sync_bit < 0) data->sync_bit = 2;
 	}
-	if (vals.ref_external >= 0 && data->link != AYLP_PARPORT_LINK_SPI) {
+	// from the hardware file it just goes unused; asked for by this run's own
+	// config, it is a mistake
+	struct json_object *run_ref = NULL;
+	if (self->params)
+		json_object_object_get_ex(self->params, "reference", &run_ref);
+	if (run_ref && data->link != AYLP_PARPORT_LINK_SPI) {
 		log_error("parport_dac: reference is only meaningful on the "
 			"spi link; the pico bridge owns the DAC's init");
 		return -1;
@@ -2426,7 +2463,8 @@ int parport_dac_fini(struct aylp_device *self)
 		if (data->pp_claimed) ioctl(data->pp_fd, PPRELEASE);
 		close(data->pp_fd);
 	}
-	if (data->hw_file) json_object_put(data->hw_file);
+	for (int i = 0; i < 2; i++)
+		if (data->hw_files[i]) json_object_put(data->hw_files[i]);
 	if (data->pci) xfree(data->pci);
 	if (data->port) xfree(data->port);
 	if (data->channels) xfree(data->channels);

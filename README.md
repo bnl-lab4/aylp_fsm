@@ -69,6 +69,24 @@ Use `cp -a`, not `cp`: the per-device names are symlinks to the one library, and
 dereferencing them turns 1.5 MB into 40 MB of identical copies.
 
 
+If you drive the parallel-port DAC, say once which board you have. This writes
+`dac.json` in the repo (git ignores it), and `parport_dac` won't start without
+it:
+
+```sh
+bash choose_dac.sh 4channel     # DAC81404 EVM
+bash choose_dac.sh 2channel     # dual DAC81401 board
+```
+
+and which PCIe card drives it (writes `pcie.json`):
+
+```sh
+bash choose_pcie.sh             # lists the connected cards
+```
+
+`setup/setup_aylp_fsm.sh` asks for both in a setup window.
+
+
 Using it
 --------
 
@@ -90,7 +108,7 @@ own registry, which is why they keep working on a host that has never heard of
 		"sensor": {"threshold": "auto", "track": true},
 		"controller": {"delay": "auto", "broad_order": 512},
 		"clamp": {"min": -0.4, "max": 0.4},
-		"actuator": {"pci": "0000:05:00.2", "channel": [0, 1]}
+		"actuator": {"channel": [0, 1]}
 	}
 }
 ```

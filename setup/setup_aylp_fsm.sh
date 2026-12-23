@@ -1,97 +1,106 @@
 #!/usr/bin/env bash
-# Ubuntu/Debian, Intel/AMD 64-bit. Run as your normal user:
-#   bash setup_aylp_fsm.sh
-# No cleanup deletion, no DAC commands, and no changes to your existing fork.
+# Set up the FSM plugin with its own anyloop and camera plugin, on Ubuntu or
+# Debian (64-bit Intel/AMD). As your normal user:
+#   bash setup/setup_aylp_fsm.sh
+# Everything goes in ~/aylp-fsm-system, which must stay there afterwards.
+# Nothing here drives the DAC, and your other checkouts are left alone.
 set -Eeuo pipefail
-trap 'echo "Setup stopped at line $LINENO. Fix the error above and rerun this script." >&2' ERR
-[[ $(uname -s) == Linux && $(uname -m) == x86_64 && $EUID != 0 ]] || {
-  echo 'Use 64-bit Intel/AMD Linux and run as your normal user.'; exit 1;
-}
-
-# 1. Install the compiler, plugin dependencies, and calibration/report libraries.
-sudo apt-get update
-sudo apt-get install -y git build-essential meson ninja-build pkg-config \
-  libjson-c-dev libgsl-dev libusb-1.0-0-dev python3 python3-numpy \
-  python3-scipy python3-matplotlib poppler-utils pciutils
-
-# 2. Keep sources and installed programs together in a permanent, private folder.
-# ZWO's library is loaded from its source folder: keep this folder after setup.
+[[ $(uname -m) == x86_64 && $EUID != 0 ]] || { echo 'Use 64-bit Intel/AMD Linux, not as root.'; exit 1; }
 base="$HOME/aylp-fsm-system"
 prefix="$base/install"
 plugins="$prefix/lib/anyloop"
-mkdir -p "$base"
 
-# Fetch fixed versions for repeatable setup. Existing checkouts are never reset.
-checkout() {
-  local name=$1 revision=$2 dir="$base/$1" fresh=0
-  if [[ ! -e "$dir" ]]; then
-    git clone "https://github.com/bnl-lab4/$name.git" "$dir"
-    fresh=1
-  fi
-  [[ -d "$dir/.git" ]] || { echo "$dir is not a Git checkout."; exit 1; }
-  [[ -z $(git -C "$dir" status --porcelain --untracked-files=no) ]] || {
-    echo "Edited source files in $dir; existing files were preserved."; exit 1;
-  }
-  if [[ $(git -C "$dir" rev-parse HEAD) != "$revision" ]]; then
-    # Only a newly cloned, untouched folder may be switched to the pinned revision.
-    if [[ $fresh == 0 ]]; then
-      echo "Unexpected source version in $dir; existing files were preserved."; exit 1
-    fi
-    git -C "$dir" checkout --detach "$revision"
-  fi
-  printf '%s\n' "$revision" > "$dir/.setup-version"
+# ---- Helpers: a setup window on a desktop, plain text without one (e.g. SSH) ----
+has_window() { [[ -n ${DISPLAY:-}${WAYLAND_DISPLAY:-} ]]; }
+fail() {
+  ((BASH_SUBSHELL == 0)) || exit 1    # the main script reports it, once
+  echo "Setup stopped: $1" >&2
+  if has_window; then zenity --error --text="Setup stopped. The terminal shows why." || true; fi
+  exit 1
 }
-checkout anyloop 6d801f807114f357c2115454cc97590732b0f1d0
-checkout aylp_fsm ceed616663d6eb332fd2c7c2be0346095fb1dc3a
-checkout aylp_asi 376daded09e3d7a7e9606ea5044ff689da9e7834
+step() {    # step PERCENT MESSAGE
+  echo "== $2"
+  printf '%s\n# %s\n' "$1" "$2" >&3 2>/dev/null || true
+}
+trap 'fail "error at line $LINENO"' ERR
+trap '' PIPE    # closing the progress window must not stop the setup
+exec 3>/dev/null
+sudo apt-get update
+sudo apt-get install -y zenity pciutils usbutils
 
-# 3. Only the CAMERA plugin needs headers linked from the Anyloop host.
-# Keep aylp_fsm's own libaylp directory intact, as required by its README.
-if [[ ! -e "$base/aylp_asi/libaylp" && ! -L "$base/aylp_asi/libaylp" ]]; then
-  ln -s "$base/anyloop/libaylp" "$base/aylp_asi/libaylp"
+# ---- Choose the hardware ----
+cards=$(lspci -Dd ::0701 | paste -sd '|')    # 0701 = parallel port
+camera=$({ lsusb -d 03c3: || true; } | cut -d ' ' -f 7- | paste -sd ',')    # 03c3 = ZWO
+card='' dac=''
+if has_window; then
+  # Ask again until both menus have been used.
+  until [[ $card == *[[:alnum:]]* && $dac == *channel ]]; do
+    answers=$(zenity --forms --title='FSM plugin setup' --width=600 --separator='|' \
+      --text="Choose the hardware on this bench.\nCamera found: ${camera:-none}" \
+      --add-combo='PCIe card' --combo-values="${cards:-None connected}" \
+      --add-combo='DAC' --combo-values='4channel|2channel') || { echo 'Cancelled.'; exit 0; }
+    IFS='|' read -r card dac <<< "$answers"
+  done
+  exec 3> >(zenity --progress --title='FSM plugin setup' --width=600 --auto-close --no-cancel || true)
 fi
-[[ $(readlink -f "$base/aylp_asi/libaylp") == "$base/anyloop/libaylp" ]] || {
-  echo 'The camera libaylp link points elsewhere; existing files were preserved.'; exit 1;
-}
 
-# 4. Build and install into the private folder. Reruns reuse each build directory.
-build_project() {
-  local dir="$base/$1"
-  if [[ -f "$dir/build/meson-private/coredata.dat" ]]; then
-    meson setup --reconfigure "$dir/build" "$dir" --prefix "$prefix" --libdir lib
-  else
-    meson setup "$dir/build" "$dir" --prefix "$prefix" --libdir lib
-  fi
-  meson compile -C "$dir/build"
-  meson test -C "$dir/build" --print-errorlogs
-  meson install -C "$dir/build"
-}
-build_project anyloop
-build_project aylp_fsm
-build_project aylp_asi
-test -f "$plugins/aylp_fsm.so"
-test -f "$plugins/aylp_asi.so"
+# ---- Install ----
+step 10 'Installing build tools and libraries'
+sudo apt-get install -y git build-essential meson ninja-build pkg-config \
+  libjson-c-dev libgsl-dev libusb-1.0-0-dev poppler-utils \
+  python3 python3-numpy python3-scipy python3-matplotlib
 
-# 5. Install the camera USB rules. Its ZWO library is already bundled in aylp_asi.
-sudo install -m 644 "$base/aylp_asi/libasi/lib/asi.rules" /etc/udev/rules.d/99-asi.rules
+step 30 'Downloading the source code'
+# Git stops here rather than overwrite edited files or merge local commits.
+download() {    # download REPO VERSION
+  [[ -d $base/$1 ]] || git clone "https://github.com/bnl-lab4/$1.git" "$base/$1"
+  git -C "$base/$1" fetch origin
+  git -C "$base/$1" checkout "$2"
+}
+mkdir -p "$base"
+download anyloop 6d801f807114f357c2115454cc97590732b0f1d0
+download aylp_asi 376daded09e3d7a7e9606ea5044ff689da9e7834
+download aylp_fsm main
+git -C "$base/aylp_fsm" merge --ff-only origin/main
+# The camera plugin builds against anyloop's headers; aylp_fsm has its own.
+[[ -e $base/aylp_asi/libaylp ]] || ln -s "$base/anyloop/libaylp" "$base/aylp_asi/libaylp"
+
+build() {    # build REPO
+  local reconfigure=()
+  if [[ -f $base/$1/build/meson-private/coredata.dat ]]; then reconfigure=(--reconfigure); fi
+  meson setup "${reconfigure[@]}" "$base/$1/build" "$base/$1" --prefix "$prefix" --libdir lib
+  meson compile -C "$base/$1/build"
+  meson test -C "$base/$1/build" --print-errorlogs
+  meson install -C "$base/$1/build"
+}
+step 40 'Building anyloop';           build anyloop
+step 55 'Building the FSM plugin';    build aylp_fsm
+step 70 'Building the camera plugin'; build aylp_asi
+
+step 80 'Installing the camera USB rules'
+sdk="$base/aylp_asi/libasi/lib"
+sudo install -m 644 "$sdk/asi.rules" /etc/udev/rules.d/99-asi.rules
 sudo udevadm control --reload-rules
-python3 -c 'import ctypes, sys; ctypes.CDLL(sys.argv[1]); print("ZWO library loads successfully.")' \
-  "$base/aylp_asi/libasi/lib/x64/libASICamera2.so"
+python3 -c 'import ctypes, sys; ctypes.CDLL(sys.argv[1])' "$sdk/x64/libASICamera2.so"    # does it load?
 
-# 6. Convert and run the synthetic example: tests plugin loading, with NO hardware.
+step 85 'Testing the plugin without hardware'
 python3 "$base/aylp_fsm/to_bundle_config.py" --prefix "$plugins" \
   "$base/aylp_fsm/contrib/conf_fsm_example.json" -o "$base/smoke.json"
 timeout 20 "$prefix/bin/anyloop" "$base/smoke.json"
 
-# 7. Save a launcher so you always use this installation, not another Anyloop.
+# A launcher, so you always run this anyloop and not another one.
 printf '#!/usr/bin/env bash\nexec %q "$@"\n' "$prefix/bin/anyloop" > "$base/run-anyloop.sh"
 chmod +x "$base/run-anyloop.sh"
-echo "Setup and synthetic test passed. Launcher: $base/run-anyloop.sh"
-echo "Plugins: $plugins"
-echo 'Reconnect the camera to apply USB rules. No DAC output was commanded.'
-echo 'For live hardware: configure the camera and PCI address, then calibrate.'
-echo 'aylp_asi does not publish timing: use calibrated numerical fs/delay settings.'
-if [[ -r /sys/kernel/security/lockdown ]]; then
-  cat /sys/kernel/security/lockdown
-  echo 'The direct PCI DAC backend requires [none] and administrator access.'
+
+step 90 'Saving the hardware choices'
+bash "$base/aylp_fsm/choose_dac.sh" "$dac" || echo "Choose the DAC later: bash $base/aylp_fsm/choose_dac.sh"
+if [[ -n $cards ]]; then bash "$base/aylp_fsm/choose_pcie.sh" "$card" || echo "Choose the card later: bash $base/aylp_fsm/choose_pcie.sh"
+else echo "No PCIe card connected. Later: bash $base/aylp_fsm/choose_pcie.sh"; fi
+
+step 100 'Done'
+if [[ -r /sys/kernel/security/lockdown ]] && ! grep -qF '[none]' /sys/kernel/security/lockdown; then
+  echo 'WARNING: the DAC needs kernel lockdown off. Turn off Secure Boot in the BIOS.'
 fi
+echo "Setup finished. Start anyloop with $base/run-anyloop.sh"
+echo 'Reconnect the camera, then check the DAC voltages and calibrate.'
+echo 'aylp_asi does not publish timing: use calibrated numerical fs/delay settings.'
