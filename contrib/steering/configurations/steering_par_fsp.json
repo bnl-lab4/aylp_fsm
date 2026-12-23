@@ -1,6 +1,6 @@
 {
 	"_1 isolate cores (after every reboot)": "contrib/camera_pcie_hardware/perf_mode.sh --on   [--status to check, --off to revert]",
-	"_2 calibrate for a new beam": "bash calibrate.sh 1000hz_20pct   [MOVES THE MIRROR. Measures K and the delay and saves them here. K also goes to the other profiles with the same frame size, and the delay to those with the same camera timing.]",
+	"_2 calibrate for a new beam": "bash calibrate.sh 1000hz_20pct   [MOVES THE MIRROR. Measures K and the delay and saves them here. K also goes to the other profiles, and the delay to those with the same camera timing. Add --center if the beam is off the camera or cut off by its edge.]",
 	"_3 run without saving": "sudo python3 contrib/steering/tools/run_steering.py live",
 	"_4 run and archive": "contrib/steering/tools/run_steering_recorded.sh --live --beam 1000hz-20pct --label <label>",
 	"_why": "doc/steering_runbook.md -- what each step does, what to check in the gain .dat before closing the loop, and what is measured at startup rather than configured. Superseded bench numbers: doc/steering_bench_history.md.",

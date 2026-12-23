@@ -27,8 +27,10 @@ import host    # noqa: E402
 
 ROOT = host.ROOT
 TRACKERS = ("anyloop:center_of_mass", "anyloop:fit_com")
-# Camera settings that change how old a frame is when the mirror moves.
-CAMERA_TIMING = ("width", "height", "exposure", "bandwidth", "high_speed")
+FRAME = ("width", "height")
+# With the frame size, the camera settings that decide how old a frame is when
+# the mirror moves.
+CAMERA_TIMING = ("exposure", "bandwidth", "high_speed")
 
 
 class Stopped(SystemExit):
@@ -289,8 +291,8 @@ def apply_survey(result_path, target_paths, max_rejected_fraction=0.25):
     tracker = tracker_of(target_paths)
     problem = survey_problem(result, tracker, max_rejected_fraction)
     if problem:
-        raise SystemExit(f"Beam check failed: {problem}. Apart from parking at "
-                         "0 V, the mirror was not driven.")
+        raise SystemExit(f"Beam check failed: {problem}. No "
+                         "test drive was made.")
     if tracker == "anyloop:center_of_mass":
         print("[COM survey] beam is good for center_of_mass, which sets its own "
               "threshold and window when it starts", flush=True)
@@ -366,7 +368,7 @@ def match_operating_point(run_path, target_paths):
         config = json.loads(path.read_text(encoding="utf-8"))
         before = json.dumps(config)
         params = camera_device(config).setdefault("params", {})
-        for key in (*CAMERA_TIMING, "gain", "start_x", "start_y"):
+        for key in (*FRAME, *CAMERA_TIMING, "gain", "start_x", "start_y"):
             if key in camera:
                 params[key] = camera[key]
         if any(device.get("uri") in TRACKERS for device in config["pipeline"]):
@@ -377,6 +379,18 @@ def match_operating_point(run_path, target_paths):
             write_config(path, config, "operating-point")
             print(f"[operating point] {path.name} now matches {run_path.name}",
                   flush=True)
+
+
+def place_tests(paths, placement):
+    """Give the test configs the beam's mirror voltage and frame size."""
+    for path in paths:
+        config = json.loads(path.read_text(encoding="utf-8"))
+        camera_device(config)["params"].update(
+            width=placement["frame"], height=placement["frame"])
+        for device in config["pipeline"]:
+            if device.get("uri") == "anyloop:parport_dac":
+                host.hold_at(device["params"], placement["volts"])
+        write_config(path, config, "placement")
 
 
 def copy_settings(source, target):
@@ -542,28 +556,51 @@ def set_directions(config, name, gain_configs, gains):
     return scale
 
 
-def install_plant(config, name, source, gains, delays, fs_hz):
-    """Put the measured numbers into one steering profile. Returns what changed.
+def resize_frame(config, name, size):
+    """Give a profile a new frame size, keeping its K physically the same.
 
-    K is the beam's movement as a fraction of the frame, so it holds for any
-    profile with the same frame size. The delay also depends on the exposure
-    and frame rate, so it only goes to profiles with the same camera timing.
+    K is the beam's movement as a fraction of half the frame, so the same
+    movement is a larger K in a smaller frame.
     """
+    camera = camera_device(config).setdefault("params", {})
+    axes = fsp_device(config, name)
+    for key, axis in (("width", "x"), ("height", "y")):
+        old = camera.get(key)
+        if isinstance(old, int) and "K" in axes.get(axis, {}):
+            axes[axis]["K"] = round(axes[axis]["K"] * (old - 1) / (size[key] - 1), 6)
+        camera[key] = size[key]
+
+
+def fsp_device(config, name):
     matches = [device for device in config.get("pipeline", [])
                if device.get("uri") == "anyloop:fsp"]
     if len(matches) != 1:
         raise SystemExit(f"{name} needs exactly one fsp device")
-    params = matches[0].setdefault("params", {})
+    return matches[0].setdefault("params", {})
+
+
+def install_plant(config, name, source, gains, delays, fs_hz):
+    """Put the measured numbers into one steering profile. Returns what changed.
+
+    K holds for any frame size once it is converted. The delay also depends on
+    the camera timing, so it only goes to profiles with the same settings, and
+    those take the calibrated frame size too.
+    """
+    params = fsp_device(config, name)
     axes = {axis: params.setdefault(axis, {}) for axis in ("x", "y")}
     camera = camera_device(config).get("params", {})
     reference = camera_device(source).get("params", {})
+    same_timing = all(camera.get(key) == reference.get(key) for key in CAMERA_TIMING)
+    if gains and delays and same_timing:
+        resize_frame(config, name, {key: reference[key] for key in FRAME})
     changed = []
-    if gains and all(camera.get(key) == reference.get(key)
-                     for key in ("width", "height")):
-        axes["x"]["K"], axes["y"]["K"] = map(abs, gains)
+    if gains:
+        for axis, gain, key in (("x", gains[0], "width"), ("y", gains[1], "height")):
+            axes[axis]["K"] = round(
+                abs(gain) * (reference[key] - 1) / (camera[key] - 1), 6)
         changed.append("gain")
-    if delays and all(camera.get(key) == reference.get(key)
-                      for key in CAMERA_TIMING):
+    if delays and same_timing and all(camera.get(key) == reference.get(key)
+                                      for key in FRAME):
         for target, value in ((params, delays[0]), (axes["x"], None),
                               (axes["y"], delays[1])):
             for key in ("delay", "delay_frac", "delay_auto_bias", "delay_ident_ms"):
@@ -580,7 +617,7 @@ def install_plant(config, name, source, gains, delays, fs_hz):
     if changed:
         parts = []
         if "gain" in changed:
-            parts.append(f"Kx={abs(gains[0]):g}, Ky={abs(gains[1]):g}")
+            parts.append(f"Kx={axes['x']['K']:g}, Ky={axes['y']['K']:g}")
         if "delay" in changed:
             parts.append(f"delay x={delays[0]:.3f}, y={delays[1]:.3f} frames "
                          f"at {fs_hz:.2f} Hz")
@@ -590,7 +627,7 @@ def install_plant(config, name, source, gains, delays, fs_hz):
     return changed
 
 
-def save_profiles(update, gain_paths, gains, delays, fs_hz):
+def save_profiles(update, gain_paths, gains, delays, fs_hz, volts):
     """Save an accepted calibration. Every profile is checked before any is written."""
     source = json.loads(root_path(update["source_config"]).read_text(encoding="utf-8"))
     main_path = root_path(update["config"])
@@ -601,7 +638,9 @@ def save_profiles(update, gain_paths, gains, delays, fs_hz):
     for path in paths:
         config = json.loads(path.read_text(encoding="utf-8"))
         if path is main_path:
-            # The camera gain and crop the calibration settled on.
+            # The frame, camera gain and crop the calibration settled on.
+            resize_frame(config, path.name, {
+                key: camera_device(source)["params"][key] for key in FRAME})
             copy_settings(camera_device(source), camera_device(config))
             if tracker_device(config)["uri"] == tracker_device(source)["uri"]:
                 copy_settings(tracker_device(source), tracker_device(config))
@@ -611,6 +650,10 @@ def save_profiles(update, gain_paths, gains, delays, fs_hz):
             before = list(dac_device(config, path.name).get("scale", [1, 1]))
             scale = set_directions(config, path.name, [
                 json.loads(test.read_text(encoding="utf-8")) for test in gain_paths], gains)
+            # So is the voltage that steering works around: 0 V unless --center
+            # had to bring the beam onto the camera.
+            host.hold_at(dac_device(config, path.name), volts)
+            changed.append(f"start at {volts} V")
             changed.append("direction" if scale == before
                            else f"direction (REVERSED: DAC scale {before} -> {scale})")
         ready.append((path, config, changed))
@@ -672,6 +715,9 @@ def main():
                         help="skip gain tests and preserve existing K values")
     parser.add_argument("--skip-delay", action="store_true",
                         help="skip delay tests and preserve existing delays")
+    parser.add_argument("--center", action="store_true",
+                        help="search for the beam with the mirror and hold the voltage "
+                             "that puts it on the camera, instead of starting at 0 V")
     parser.add_argument("--stop-file", type=Path,
                         help="stop safely as soon as this file exists")
     parser.add_argument("--progress", action="store_true",
@@ -700,6 +746,8 @@ def main():
             flags.append("--skip-gain")
         if opts.skip_delay:
             flags.append("--skip-delay")
+        if opts.center:
+            flags.append("--center")
         command = " ".join([
             "sudo", "chrt", "-f", "80", "taskset", "-c", "2",
             sys.executable, str(Path(__file__).resolve()),
@@ -743,7 +791,7 @@ def main():
         runner.catch_signals()
     try:
         return calibrate(opts, manifest, runner, output, pdfunite, hardware_pdf,
-                         anyloop, anyloop_args, park_command, roi_command)
+                         anyloop, anyloop_args, roi_command)
     finally:
         if runner.drove:
             runner.park_at_end(park_command)
@@ -753,11 +801,16 @@ def main():
 
 
 def calibrate(opts, manifest, runner, output, pdfunite, hardware_pdf,
-              anyloop, anyloop_args, park_command, roi_command):
+              anyloop, anyloop_args, roi_command):
     roi = manifest["roi_refresh"]
+    # Where find_beam.py puts the mirror. Every test works around this voltage.
+    placement = {"volts": [0.0, 0.0], "frame": None}
 
     def refresh_roi(reason):
-        print(f"[park FSM at 0 V: {reason}] {' '.join(park_command)}",
+        volts = placement["volts"]
+        park_command = [str(anyloop), *anyloop_args, str(
+            host.PARK if opts.dry_run else host.write_park(volts))]
+        print(f"[hold mirror at {volts} V: {reason}] {' '.join(park_command)}",
               flush=True)
         print(f"[refresh ROI: {reason}] {' '.join(roi_command)}", flush=True)
         if not opts.dry_run:
@@ -794,11 +847,34 @@ def calibrate(opts, manifest, runner, output, pdfunite, hardware_pdf,
                               camera_targets)
     max_rejected = survey.get("max_rejected_fraction", 0.25)
     tracker = tracker_of(survey_targets)
-    runner.step(5, "Finding the beam")
-    refresh_roi("before COM survey")
-    runner.step(12, "Checking the beam")
+    runner.step(3, "Finding the beam")
     capture_command = [str(anyloop), *anyloop_args, str(survey_config)]
     exposure, gain = read_camera_settings(survey_config)
+    find_output = host.STAGING / "find_beam.json"
+    find_command = [
+        sys.executable, str(Path(__file__).resolve().parent / "find_beam.py"),
+        "--exposure", str(round(exposure)),
+        "--gain", str(round(roi.get("probe_gain", gain))), "--output", str(find_output),
+        *(["--center"] if opts.center else [])]
+    if opts.skip_gain or opts.skip_delay:
+        # What is not measured again only holds for the frame it was measured in.
+        size = camera_device(json.loads(survey_config.read_text(encoding="utf-8")))[
+            "params"]["width"]
+        find_command += ["--frame", str(size)]
+    print(f"[find beam] {' '.join(find_command)}", flush=True)
+    if not opts.dry_run:
+        find_output.unlink(missing_ok=True)
+        runner.drove = True
+        if runner.run(find_command, check=False):
+            try:
+                reason = json.loads(find_output.read_text(encoding="utf-8"))["error"]
+            except (OSError, ValueError, KeyError):
+                reason = "see the lines above"
+            raise SystemExit(f"Could not place the beam: {reason}. Nothing was saved.")
+        placement.update(json.loads(find_output.read_text(encoding="utf-8")))
+        place_tests(dict.fromkeys(map(root_path, roi["configs"])), placement)
+    refresh_roi("before COM survey")
+    runner.step(14, "Checking the beam")
     measured_fs = float(survey["fs_hz"])
     analyze_command = [
         str(survey_analyzer), str(survey_capture),
@@ -853,8 +929,8 @@ def calibrate(opts, manifest, runner, output, pdfunite, hardware_pdf,
                       "before the sweeps", flush=True)
         else:
             raise SystemExit(
-                f"the camera gain did not settle after {attempts} captures. Apart "
-                "from parking at 0 V, the mirror was not driven.")
+                f"the camera gain did not settle after {attempts} captures. No "
+                "test drive was made.")
         apply_survey(survey_result, survey_targets, max_rejected)
 
     if opts.com_only:
@@ -980,7 +1056,7 @@ def calibrate(opts, manifest, runner, output, pdfunite, hardware_pdf,
         runner.step(93, "Saving the results")
         configs = {run["name"]: root_path(run["config"]) for run in manifest["runs"]}
         save_profiles(update, [configs[update[key]] for key in ("x_gain_run", "y_gain_run")],
-                      gains, delays, fs_hz)
+                      gains, delays, fs_hz, placement["volts"])
 
     if not inputs:
         print("[combine] no actuator reports requested", flush=True)

@@ -133,10 +133,21 @@ while a profile says `"uncalibrated"`. **Calibrating moves the mirror**, by up t
 bash calibrate.sh
 ```
 
-It asks which beam you use, checks that the beam is usable, measures the gain (K)
-and the loop delay of each axis, and saves them to the steering profiles only if
-every test passes. It always parks the mirror at 0 V at the end, even if you stop
+It asks which beam you use, picks the frame size that contains the beam, checks
+that the beam is usable, measures the gain (K) and the loop delay of each axis,
+and saves them to the steering profiles only if every test passes. It always parks the mirror at 0 V at the end, even if you stop
 it with Ctrl-C. Calibrate again if the beam, camera or DAC changes.
+
+If the beam is off the camera, or cut off by its edge, use:
+
+```sh
+bash calibrate.sh dc --center
+```
+
+This searches for the beam with the mirror, **by up to 10 V each way**, and
+steering then starts at the smallest voltage that brings the whole beam onto the
+camera. Without it steering starts at 0 V, and the loop itself corrects a small
+offset.
 
 `fsp` can also estimate the delay itself (`"auto"`), but that has not been
 validated on the bench and is off in every profile.

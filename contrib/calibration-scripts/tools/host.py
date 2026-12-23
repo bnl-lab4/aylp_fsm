@@ -8,6 +8,7 @@ import copy
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 
@@ -43,6 +44,46 @@ def write_temporary(config):
     return Path(name)
 
 
+PARK = ROOT / "contrib/calibration-scripts/configurations/conf_parport_dac_park.json"
+
+
+def park_config(volts):
+    """A config that puts the mirror at [y, x] volts and leaves it there."""
+    config = json.loads(PARK.read_text(encoding="utf-8"))
+    for stage in config["pipeline"]:
+        if stage.get("uri") == "anyloop:parport_dac":
+            hold_at(stage["params"], volts)
+    return config
+
+
+def hold_at(dac, volts):
+    """Make a parport_dac work around [y, x] volts, with range left for 1 V more."""
+    dac["offset"] = [float(value) for value in volts]
+    if max(map(abs, volts)) > 4:
+        dac["range"] = "+-10"
+        if "range_max" in dac:
+            dac["range_max"] = "+-10"
+    else:
+        dac["range"] = "+-5"
+
+
+def steering_volts(config):
+    """The voltage a steering profile works around, which centres the beam."""
+    for stage in config.get("pipeline", []):
+        if stage.get("uri") == "anyloop:parport_dac":
+            return [float(value) for value in stage["params"].get("offset", [0, 0])]
+    return [0.0, 0.0]
+
+
+def write_park(volts):
+    """Write a config that parks at volts to the staging folder."""
+    STAGING.mkdir(parents=True, exist_ok=True)
+    path = STAGING / "park.json"
+    path.write_text(json.dumps(park_config(volts), indent="\t") + "\n", encoding="utf-8")
+    give_back(path)
+    return path
+
+
 def give_back(path):
     """Under sudo, leave a file owned by the person who ran it, not by root."""
     uid, gid = os.environ.get("SUDO_UID"), os.environ.get("SUDO_GID")
@@ -73,3 +114,19 @@ def uncalibrated(config):
             missing += [key for key in ("delay", "fs")
                         if params.get(key) == "uncalibrated"]
     return missing
+
+
+def main():
+    """host.py park PROFILE: hold the mirror where that steering profile starts."""
+    if len(sys.argv) != 3 or sys.argv[1] != "park":
+        sys.exit("usage: host.py park PROFILE.json")
+    profile = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
+    config = write_temporary(park_config(steering_volts(profile)))
+    try:
+        sys.exit(subprocess.run([str(ANYLOOP), str(config)], cwd=ROOT).returncode)
+    finally:
+        config.unlink(missing_ok=True)
+
+
+if __name__ == "__main__":
+    main()

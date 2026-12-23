@@ -195,7 +195,7 @@ install_plugin() {    # install_plugin ANYLOOP CARD DAC; ANYLOOP is a folder or 
 # ---- Start ----
 case ${1:-} in
   --install) install_plugin "${2:-download}" "${3:-}" "${4:-}" ;;
-  --calibrate) exec bash "$plugin/calibrate.sh" "$2" --wizard "$3" ;;
+  --calibrate) exec bash "$plugin/calibrate.sh" "${@:2}" ;;
   -*) echo 'Usage: bash setup/setup_aylp_fsm.sh [ANYLOOP_FOLDER]'; exit 1 ;;
   *)
     if [[ -n ${DISPLAY:-}${WAYLAND_DISPLAY:-} ]]; then

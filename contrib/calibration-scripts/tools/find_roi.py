@@ -144,7 +144,8 @@ def sensor_size(camera):
     return None
 
 
-def capture(exposure, gain=None, camera=None, sensor=None, index=None):
+def capture(exposure, gain=None, camera=None, sensor=None, index=None,
+            frames=None):
     """Run probe_frame.json (with overrides applied) -> aylp path."""
     os.makedirs(os.path.join(ROOT, "data/calibration/run_staging"), exist_ok=True)
     cfg = json.load(open(PROBE_CFG))
@@ -177,6 +178,8 @@ def capture(exposure, gain=None, camera=None, sensor=None, index=None):
     for st in cfg["pipeline"]:
         if "file_sink" in st.get("uri", ""):
             st["params"]["filename"] = fresh
+        if frames and "stop_after_count" in st.get("uri", ""):
+            st["params"]["count"] = frames
     tmp = os.path.join(ROOT, ".find_roi_probe.json")
     with open(tmp, "w") as stream:
         json.dump(host.convert(cfg), stream)
@@ -378,6 +381,7 @@ def beam_com(img):
         "threshold_support": threshold_support, "dominance": dominance,
         "peak_signal": peak_signal, "background": background,
         "noise": noise, "snr": snr,
+        "span_x": span_x, "span_y": span_y,
     }
 
 

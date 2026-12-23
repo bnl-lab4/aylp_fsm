@@ -342,8 +342,8 @@ class Wizard(tk.Tk):
     def calibration(self):
         self.stop = None
         self.page(4, "Calibrate steering", "Steering stays off until it is calibrated on this "
-                  "bench. This measures how far the mirror moves per volt, and the delay of "
-                  "the loop.", self.finish)
+                  "bench. This finds the beam, then measures how far the mirror moves per "
+                  "volt and the delay of the loop.", self.finish)
         missing = [name for name, value in (("PCIe card", self.choice["card"]),
                                             ("camera", read_json("camera.json"))) if not value]
         now = tk.BooleanVar(self, False)
@@ -360,9 +360,13 @@ class Wizard(tk.Tk):
         beam = ttk.Combobox(row, state="readonly", values=list(BEAMS))
         beam.bind("<<ComboboxSelected>>", lambda _: update())
         beam.pack(side="left", fill="x", expand=True)
+        center = tk.BooleanVar(self, False)
+        ttk.Checkbutton(form, text="Search for the beam (if it is off the camera, or cut off by "
+                        "its edge)", variable=center, command=lambda: search()).pack(
+            anchor="w", pady=(0, 8))
         checks = []
         for text in ("I have checked the DAC voltages.",
-                     "The beam is on and reaches the camera.",
+                     "The laser is on.",
                      "It is safe for the mirror to move, up to 1 V each way."):
             checks.append(tk.BooleanVar(self, False))
             ttk.Checkbutton(form, text=text, variable=checks[-1],
@@ -376,20 +380,26 @@ class Wizard(tk.Tk):
         widgets = [box for box in form.winfo_children() if isinstance(box, ttk.Checkbutton)]
 
         def start():
-            self.calibrate(BEAMS[beam.get()])
+            self.calibrate(BEAMS[beam.get()], center.get())
+
+        def search():
+            checks[-1].set(False)    # the distance changed, so ask again
+            update()
 
         def update():
             beam.configure(state="readonly" if now.get() else "disabled")
+            widgets[-1].configure(text="It is safe for the mirror to move, up to " + (
+                "10 V each way." if center.get() else "1 V each way."))
             for box in widgets:
                 box.configure(state="normal" if now.get() else "disabled")
             ready = not now.get() or (beam.get() and all(check.get() for check in checks))
             self.next.configure(text="Start" if now.get() else "Next >",
                                 command=start if now.get() else self.finish,
                                 state="normal" if ready else "disabled")
-        self.calibration_form = (now, beam, checks, update)
+        self.calibration_form = (now, beam, checks, update, center)
         update()
 
-    def calibrate(self, beam):
+    def calibrate(self, beam, center=False):
         self.stop = Path(self.temp.name) / "stop"
         self.stop.unlink(missing_ok=True)
 
@@ -397,7 +407,8 @@ class Wizard(tk.Tk):
             self.stop = None
             self.calibrated = True
             self.finish()
-        self.work(4, "Calibrating", ["--calibrate", beam, str(self.stop)],
+        self.work(4, "Calibrating", ["--calibrate", beam, "--wizard", str(self.stop)]
+                  + (["--center"] if center else []),
                   done, self.calibration)
 
     def finish(self):

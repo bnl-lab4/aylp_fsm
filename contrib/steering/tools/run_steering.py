@@ -16,7 +16,6 @@ sys.dont_write_bytecode = True    # these run as root; leave no root-owned cache
 import host    # noqa: E402
 
 ANYLOOP = host.ANYLOOP
-PARK = ROOT / "contrib" / "calibration-scripts" / "configurations" / "conf_parport_dac_park.json"
 FIND_ROI = ROOT / "contrib" / "calibration-scripts" / "tools" / "find_roi.py"
 RUNS = {
 	"live": PROFILES / "steering_par_fsp.json",
@@ -32,15 +31,16 @@ def main():
         description="Park the FSM, recenter the ROI, then start steering")
     parser.add_argument("waveform", choices=RUNS)
     parser.add_argument("--settle", type=float, default=2.0,
-                        help="seconds to settle at 0 V before ROI capture")
+                        help="seconds to settle before ROI capture")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
 
     run_config = RUNS[args.waveform]
-    for path in (ANYLOOP, PARK, FIND_ROI, run_config):
+    for path in (ANYLOOP, host.PARK, FIND_ROI, run_config):
         if not path.is_file():
             raise SystemExit(f"required file not found: {path}")
-    missing = host.uncalibrated(json.loads(run_config.read_text()))
+    profile = json.loads(run_config.read_text())
+    missing = host.uncalibrated(profile)
     if missing:
         message = (f"{run_config.name} has not been calibrated on this bench "
                    f"({', '.join(missing)}). Run: bash {ROOT}/calibrate.sh")
@@ -53,7 +53,11 @@ def main():
             f"sudo chrt -f 80 taskset -c 2 {sys.executable} "
             f"{Path(__file__).resolve()} {args.waveform}")
 
-    park = [str(ANYLOOP), "-p", str(PARK)]
+    # Not at 0 V: at the voltage that centres the beam, where steering starts.
+    volts = host.steering_volts(profile)
+    print(f"[mirror] {volts[0]:+.3f}, {volts[1]:+.3f} V", flush=True)
+    park = [str(ANYLOOP), "-p",
+            str(host.PARK if args.dry_run else host.write_park(volts))]
     recenter = [
         sys.executable, str(FIND_ROI), "--settle", str(args.settle),
         "--ref-config", str(run_config), "--write",
