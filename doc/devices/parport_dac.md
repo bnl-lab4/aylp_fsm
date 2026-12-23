@@ -8,6 +8,11 @@ parallel-port card — the fast replacement for the `piplate_bridge` /
 DAQC2 serial DAC path, whose ~0.5–0.7 ms per `setDAC` was a large share of the
 loop's transport delay.
 
+It also drives our own **dual DAC81401 board** (two channels, written in
+parallel): set `board` to `"dual_dac81401"` and see
+[Dual DAC81401 board](#dual-dac81401-board). The rest of this page describes
+the DAC81404 EVM, which is the default.
+
 Like `piplate_bridge`, one stage can drive several channels: pass arrays for
 `channel`/`index`/`scale`/`offset`/`range`/`start_delay` (any scalar is
 broadcast to every channel), and each channel's output voltage is
@@ -334,8 +339,74 @@ the current callers — the only runtime-variable register address this file
 ever constructs is `DACx = DAC0 + channel`, and `channel` is itself bounds
 checked to 0–3 at init, so it can't drift outside 0x10–0x13 either.
 
+Dual DAC81401 board
+-------------------
+
+`"board": "dual_dac81401"` drives the rev C board: two single-channel DAC81401s
+sharing SCLK and SYNC, each with its own SDIN lane.
+
+**Not yet run on hardware.** `devices/parport_dac_dual_test.c` checks the driver
+against two simulated DACs; nothing has been measured on a real board.
+
+| signal | DB25 pin | parport |
+|---|---|---|
+| SCLK | 2 | D0 |
+| SYNC | 3 | D1 |
+| SDIN lanes | 4–9 | D2–D7 |
+| SDO (inverted) | 10 | ACK, status bit 6 |
+| FAULT (active low) | 15 | ERROR, status bit 3 |
+
+What is different from the EVM:
+
+  - **Both channels go out in one frame** and step together on its SYNC rising
+    edge, so two channels cost the same as one. `sync_update` is accepted and
+    ignored.
+  - **Channels are lanes.** `channel` is an index into `lane_bits`, which must
+    match the jumpers. With the default `[2, 3]`:
+
+    | `channel` | output | DAC | jumper |
+    |---|---|---|---|
+    | 0 | OUT1 | U2 | JP2 on D2 |
+    | 1 | OUT2 | U1 | JP1 on D3 |
+
+    Chained boards add lanes: `"lane_bits": [2, 3, 4, 5]` gives channels 0–3.
+  - **The reference is external by default** (REF5025 through JP8). Set
+    `reference` to match JP8: fitted is `"external"`, open is `"internal"`.
+    `"internal"` with JP8 fitted makes the two references fight.
+  - **FAULT is watched when `crc` is on** (`fault_check`). On a fault, every
+    DAC's range and code are re-sent and the alarm is reset.
+  - A **range change** (`range_max`) goes out in frames of its own, so that
+    channel moves slightly before the others in that iteration.
+  - **`verify`** updates both channels together, then re-sends and checks them
+    one at a time. Do the SDO bench test in the board's README first.
+
+`contrib/conf_dual_dac81401_example.json` is a complete example.
+
 Parameters
 ----------
+
+### Board
+
+  - `board` (string) (optional)
+    - `"dac81404"` (default): the four-channel EVM. `"dual_dac81401"`: the
+      two-channel board, written in parallel. `spi` link only.
+  - `reference` (string) (optional)
+    - `"internal"` or `"external"`: whether the DAC's own 2.5 V reference or
+      one on the board drives VREFIO. Works on both boards (`spi` link only)
+      and must match the jumper: JP8 on the dual board, J16 on the EVM. Default
+      `"internal"` on `dac81404`, `"external"` on `dual_dac81401`.
+  - `lane_bits` (integer or array) (optional, `dual_dac81401` only)
+    - Data pin (0–7) carrying each channel's SDIN (default `[2, 3]`, at most
+      six).
+  - `fault_check` (boolean) (optional, `dual_dac81401` only)
+    - Check FAULT once per iteration and recover (default: same as `crc`).
+      Costs one non-posted status read per iteration.
+  - `fault_status_bit` (integer) (optional, `dual_dac81401` only)
+    - Status-register bit carrying FAULT (default 3, the standard SPP `/ERROR`
+      position; not measured on this card).
+  - `sdo_invert` (boolean) (optional)
+    - Invert the SDO bit read by `verify` (default true on `dual_dac81401`,
+      whose 74LVC1G06 gates invert it, false on `dac81404`).
 
 ### Transport
 
@@ -375,7 +446,8 @@ Parameters
     - `"spi"` (default) or `"pico"`.
   - `sclk_bit`, `sdin_bit`, `sync_bit` (integer) (optional)
     - Data pins (0–7) carrying the SPI signals in the `spi` link
-      (defaults 0, 1, 2 = DB25 pins 2, 3, 4).
+      (defaults 0, 1, 2 = DB25 pins 2, 3, 4). On the `dual_dac81401` board
+      `sync_bit` defaults to 1 and `lane_bits` replaces `sdin_bit`.
   - `clk_ctrl_bit` (integer) (optional)
     - Control line clocking bytes into the bridge in the `pico` link:
       0 = STROBE (pin 1), 1 = AUTOFD (14), 2 = INIT (16), 3 = SELECT (17).

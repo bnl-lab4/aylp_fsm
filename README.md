@@ -14,7 +14,7 @@ and can be used on their own:
 | --- | --- |
 | sensors | `center_of_mass`, `wfs_com`, `fit_com` |
 | controllers | `fsp` (adaptive filtered Smith predictor / LQG), `pid`, `kalman_filter`, `biquad_filter` |
-| actuators | `parport_dac` (TI DAC81404 over a PCIe parallel card), `piplate_bridge`, `kdc101`, `tic_t834` |
+| actuators | `parport_dac` (TI DAC81404 or dual DAC81401 board over a PCIe parallel card), `piplate_bridge`, `kdc101`, `tic_t834` |
 | identification | `bode_plot`, `gain_test`, `prbs_test`, `latency_test`, `attenuation_test`, `spiral_search` |
 | plumbing | `clamp`, `delay`, `file_sink`, `logger`, `matmul`, `poke`, `remove_piston`, `stop_after_count`, `test_source`, `udp_sink`, `udp_source`, `vonkarman_stream` |
 

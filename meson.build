@@ -216,3 +216,12 @@ test_parport_dac_range = executable('test_parport_dac_range',
 	install: false,
 	include_directories: include_directories('.'))
 test('parport_dac_range', test_parport_dac_range)
+
+# includes parport_dac.c itself, to put a simulated board behind its ioctls
+test_parport_dac_dual = executable('test_parport_dac_dual',
+	['devices/parport_dac_dual_test.c', 'devices/parport_dac_range.c',
+		'libaylp/logging.c', 'libaylp/xalloc.c'],
+	install: false,
+	dependencies: deps,
+	include_directories: [incdir, include_directories('devices')])
+test('parport_dac_dual', test_parport_dac_dual)

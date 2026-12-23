@@ -23,6 +23,19 @@ enum aylp_parport_link {
 	AYLP_PARPORT_LINK_PICO,
 };
 
+/** Which DAC board is on the spi link. */
+enum aylp_parport_board {
+	/** BP-DAC81404EVM: one quad DAC, one SDIN, four channels. */
+	AYLP_PARPORT_BOARD_DAC81404,
+	/** Our dual DAC81401 board (rev C): single-channel DACs sharing SCLK
+	* and SYNC, one SDIN lane each, all written by the same frame. */
+	AYLP_PARPORT_BOARD_DUAL_DAC81401,
+};
+
+/** Data pins left for SDIN lanes once SCLK and SYNC have theirs, i.e. three
+* chained dual DAC81401 boards. */
+#define AYLP_PARPORT_MAX_LANES 6
+
 struct aylp_parport_dac_data {
 	// ------------------------------------------------------------------
 	// transport
@@ -56,9 +69,16 @@ struct aylp_parport_dac_data {
 	// ------------------------------------------------------------------
 	// link
 	enum aylp_parport_link link;
+	enum aylp_parport_board board;
+	// GENCONFIG.REF-PWDWN: true = the DAC's internal reference is off and
+	// something on the board drives VREFIO
+	bool ref_external;
 	// spi link: which data pin (D0-D7) carries each SPI signal
 	int sclk_bit;
-	int sdin_bit;
+	int sdin_bit;		// dac81404 board only
+	// dual_dac81401 board: lane_bits[channel] is that DAC's SDIN pin
+	int lane_bits[AYLP_PARPORT_MAX_LANES];
+	int n_lanes;
 	int sync_bit;		// SYNC: active-low frame bracket (SLASEH2A pin name, no "Z")
 	// pico link: which control line clocks a byte in, and where the
 	// channel number sits
@@ -70,7 +90,9 @@ struct aylp_parport_dac_data {
 	// register back over SDO/ACK
 	bool verify;
 	int ack_status_bit;	// status-register bit carrying SDO (default 6)
-	bool verify_confirmed[4];	// per DAC channel: logged its first OK yet?
+	bool sdo_invert;	// SDO reaches the port inverted (74LVC1G06 gates)
+	// per DAC channel: logged its first OK yet?
+	bool verify_confirmed[AYLP_PARPORT_MAX_LANES];
 	long diag_verify_fail;		// confirmed-wrong writes
 	long diag_verify_unconfirmed;	// echo sanity check failed
 	// frame error checking (SLASEH2A 8.5.3): `crc` is the user's request;
@@ -79,6 +101,12 @@ struct aylp_parport_dac_data {
 	// itself gone out in the old (non-CRC) format, see dac_configure()
 	bool crc;
 	bool crc_active;
+	// FAULT (dual_dac81401 board only): active-low, shared by every DAC
+	bool fault_check;
+	int fault_status_bit;	// status-register bit carrying FAULT (default 3)
+	bool fault_stuck;	// low, and recovery did not release it
+	double fault_retry_t;	// next recovery attempt while stuck (s)
+	long diag_faults;
 
 	// ------------------------------------------------------------------
 	// outputs -- one stage can drive all four DAC channels

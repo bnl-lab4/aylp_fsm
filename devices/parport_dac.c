@@ -135,6 +135,44 @@
 // the BRIDGEplate it replaces. Use it to check wiring and frames, not to close
 // a loop. Nothing here touches interrupts or DMA.
 //
+// BOARDS: everything above describes board="dac81404", the BP-DAC81404EVM and
+// the default. board="dual_dac81401" is our own board (rev C, two
+// single-channel DAC81401s, SLASEH4A). What differs:
+//   - SCLK (D0) and SYNC (D1) are shared by every DAC and each DAC has its own
+//     SDIN lane (D2..D7, picked by JP1/JP2). One frame carries a different
+//     word on every lane, so all channels cost a single frame and step
+//     together on its SYNC rising edge. DACs with nothing to receive get
+//     zeros, which is a NOP (its CRC-8 is zero as well).
+//   - The register map is a subset: one DAC register (10h), one range field,
+//     and no SYNCCONFIG, BRDCONFIG, BRDCAST or SOFT-LDAC.
+//   - SDO is wired-OR through open-drain inverters, so `verify` reads one
+//     DAC at a time and inverts the bit; FAULT comes back on DB25 pin 15.
+//   - VREFIO is normally driven by an on-board REF5025 -- see `reference`.
+// NOT YET RUN ON HARDWARE (written 2026-12-23): parport_dac_dual_test.c checks
+// it against a simulated pair of DACs only.
+//
+// Params (board):
+//   board     -- "dac81404" (default) or "dual_dac81401"
+//   reference -- "internal" or "external": whether the DAC's own 2.5 V
+//                reference drives VREFIO or the board does. Must match the
+//                jumper: on the dual board JP8 fitted = external, JP8 open =
+//                internal; on the EVM J16 with none fitted = internal.
+//                Defaults to internal on dac81404 (what this file always did)
+//                and external on dual_dac81401. "internal" with JP8 fitted
+//                makes two references fight over one net
+//   lane_bits -- dual_dac81401 only: data pin (0-7) carrying each channel's
+//                SDIN, so lane_bits[0] is channel 0's (default [2, 3]). Up to
+//                six entries, for chained boards. Must match JP1/JP2; JP2's
+//                DAC (U2) comes out on OUT1 and JP1's (U1) on OUT2
+//   fault_check -- dual_dac81401 only: look at FAULT once per iteration, and
+//                on a fault re-send every DAC's range and code and reset the
+//                alarm (default: same as `crc`). Costs one non-posted status
+//                read per iteration
+//   fault_status_bit -- status-register bit carrying FAULT (default 3, the
+//                standard SPP /ERROR position; unverified on this card)
+//   sdo_invert -- SDO arrives inverted (default true on dual_dac81401, whose
+//                74LVC1G06 gates invert; false on dac81404)
+//
 // Params (transport):
 //   backend   -- "mmio" (default) or "ppdev"
 //   pci       -- PCI slot of the parallel function (default "0000:05:00.2");
@@ -157,7 +195,9 @@
 // Params (link):
 //   link      -- "spi" (default) or "pico"
 //   sclk_bit, sdin_bit, sync_bit -- data pins carrying the SPI signals in
-//                spi link (defaults 0, 1, 2 = DB25 pins 2, 3, 4)
+//                spi link (defaults 0, 1, 2 = DB25 pins 2, 3, 4). On the
+//                dual_dac81401 board SYNC defaults to 1 and lane_bits
+//                replaces sdin_bit
 //   clk_ctrl_bit -- control line clocking bytes into the bridge in pico link:
 //                0=STROBE(pin 1) 1=AUTOFD(14) 2=INIT(16) 3=SELECT(17)
 //                (default 0)
@@ -232,7 +272,8 @@
 //                comment on why.
 //
 // Params (outputs -- same meaning as piplate_bridge, so configs port over):
-//   channel   -- DAC channel(s), 0=DACA 1=DACB 2=DACC 3=DACD, scalar or array
+//   channel   -- DAC channel(s), 0=DACA 1=DACB 2=DACC 3=DACD, scalar or array.
+//                On the dual_dac81401 board, an index into lane_bits
 //   index     -- pipeline vector element(s) to command (default 0)
 //   scale     -- volts per pipeline unit (default 1.0)
 //   offset    -- volts at zero command (default 0.0)
@@ -257,7 +298,9 @@
 //                apart. Worth it when two channels drive one physical axis
 //                (an X/Y mirror, a coarse/fine pair) and the skew between
 //                them is a real disturbance; pointless for one channel, and
-//                rejected on the pico link. spi link only
+//                rejected on the pico link. spi link only. The
+//                dual_dac81401 board always updates together for free, so
+//                this is accepted there and ignored
 //   reset_at_init -- issue a DAC soft reset before configuring (default true;
 //                spi link only)
 //
@@ -311,6 +354,9 @@
 // measured on this card's status register the way the data/control pin
 // levels were -- see `verify`'s doc comment.
 #define SPP_STATUS_ACK_DEFAULT 6
+// /ERROR (DB25 pin 15), also direct and also only the generic convention. The
+// dual DAC81401 board returns FAULT on it.
+#define SPP_STATUS_ERROR_DEFAULT 3
 // the ECP ECR lives in the same block, not in the second memory BAR (BAR5
 // holds the AX99100's own configuration registers and does not mirror it)
 #define SPP_ECR_DEFAULT     0x2A8
@@ -338,6 +384,8 @@
 
 // GENCONFIG with REF-PWDWN (bit 14) cleared: internal reference on
 #define DAC_GENCONFIG_REF_ON 0x0000
+// ...and with it set: internal reference off, VREFIO is an input
+#define DAC_GENCONFIG_REF_OFF 0x4000
 // SYNCCONFIG bits 3-0 are DACA/B/C/D-SYNC-EN, i.e. bit N selects channel N's
 // update mode (SLASEH2A 8.6.7, table 8-14); bits 15-4 are read-only reserved.
 // Clear = asynchronous, "a DAC data register write results in an immediate
@@ -363,6 +411,8 @@
 // the LDAC trigger 8.3.3.1.1 describes -- the other half is the LDAC pin,
 // which nothing here drives and which is not even wired on this build.
 #define DAC_TRIGGER_SOFT_LDAC 0x0010
+// TRIGGER ALM-RESET, bit 8: clears a latched alarm, and with it FAULT
+#define DAC_TRIGGER_ALM_RESET 0x0100
 // SPICONFIG reset value is 0x0AA4 (SLASEH2A 8.6.4), which has bit 5
 // (DEV-PWDWN) set -- the WHOLE DEVICE, not just the reference or individual
 // channels, wakes up powered down, separately from GENCONFIG.REF-PWDWN and
@@ -380,6 +430,9 @@
 // enabled" (SLASEH2A 8.6.4). OR this into the SPICONFIG write when `crc`
 // is requested.
 #define SPICONFIG_CRC_EN_BIT 0x0010
+// SPICONFIG bit 2, SDO-EN. Cleared on the dual DAC81401 board unless `verify`
+// needs it, because every DAC there shares one return line.
+#define SPICONFIG_SDO_EN_BIT 0x0004
 
 // The transfer function is CODE / 2^N, not CODE / (2^N - 1): SLASEH2A
 // equations 1 and 2 read VOUT = VREFIO*GAIN*CODE/2^N (unipolar) and
@@ -582,8 +635,25 @@ static void unbind_parport_pc(const char *pci)
 * stray write there can do real, permanent damage, not just nothing.
 * Checked in spi_frame_rw() itself, the single choke point every write goes
 * through, rather than trusted to be true by inspection of the callers. */
-static bool dac_addr_writable(uint8_t addr)
+static bool dac_addr_writable(const struct aylp_parport_dac_data *data,
+	uint8_t addr)
 {
+	// DAC81401 (SLASEH4A table 7-2): everything else, including the quad
+	// part's SYNCCONFIG, BRDCONFIG, BRDCAST and DACB-D, is reserved
+	if (data->board == AYLP_PARPORT_BOARD_DUAL_DAC81401) {
+		switch (addr & 0x3F) {
+		case DAC_REG_NOP:
+		case DAC_REG_SPICONFIG:
+		case DAC_REG_GENCONFIG:
+		case DAC_REG_DACPWDWN:
+		case DAC_REG_DACRANGE:
+		case DAC_REG_TRIGGER:
+		case DAC_REG_DAC0:
+			return true;
+		default:
+			return false;
+		}
+	}
 	switch (addr & 0x3F) {
 	case DAC_REG_NOP:
 	case DAC_REG_SPICONFIG:
@@ -613,8 +683,13 @@ static bool dac_addr_writable(uint8_t addr)
 * one of its fields is typed W with reset 0000h in table 8-17, so it counts
 * as write-only here too. spi_write_verified() falls back to checking the
 * R/W+address echo (SLASEH2A table 8-3) for these. */
-static bool dac_addr_readable(uint8_t addr)
+static bool dac_addr_readable(const struct aylp_parport_dac_data *data,
+	uint8_t addr)
 {
+	// unlike the quad part, the DAC81401 types DACRANGE R/W
+	if (data->board == AYLP_PARPORT_BOARD_DUAL_DAC81401
+	&& (addr & 0x3F) == DAC_REG_DACRANGE)
+		return true;
 	switch (addr & 0x3F) {
 	case DAC_REG_DEVICEID:
 	case DAC_REG_STATUS:
@@ -629,10 +704,115 @@ static bool dac_addr_readable(uint8_t addr)
 	}
 }
 
+/** One DAC's half of an access cycle: the data pin its SDIN hangs off, and
+* the 24 bits of R/W + address + data to clock into it. */
+struct spi_word {
+	uint8_t pin_mask;
+	uint32_t content;
+};
+
+static inline bool is_dual(const struct aylp_parport_dac_data *data)
+{
+	return data->board == AYLP_PARPORT_BOARD_DUAL_DAC81401;
+}
+
+/** The data pin carrying SDIN for DAC channel `channel`. The quad DAC has one
+* SDIN whatever the channel. */
+static inline uint8_t sdin_mask(const struct aylp_parport_dac_data *data,
+	int channel)
+{
+	return (uint8_t)(1u << (is_dual(data) ? data->lane_bits[channel]
+		: data->sdin_bit));
+}
+
+/** The register holding `channel`'s code. Each DAC81401 has just the one. */
+static inline uint8_t dac_code_reg(const struct aylp_parport_dac_data *data,
+	int channel)
+{
+	return (uint8_t)(DAC_REG_DAC0 + (is_dual(data) ? 0 : channel));
+}
+
+/** Pack an access cycle: bit 23 = R/W (0 = write, 1 = read), bit 22 don't
+* care, bits 21-16 = address, bits 15-0 = data (don't care on a read). */
+static inline uint32_t spi_content(bool read, uint8_t addr, uint16_t value)
+{
+	return ((uint32_t)(read ? 1 : 0) << 23)
+		| ((uint32_t)(addr & 0x3F) << 16) | value;
+}
+
+/** Clock `n` words out together, one per SDIN pin, inside a single SYNC
+* bracket. Every other DAC on the bus clocks in zeros, i.e. a NOP -- valid
+* under CRC too, since the CRC-8 of three zero bytes is zero. Costs the same
+* number of port writes whatever `n` is. `crc_frame` selects the 32-bit
+* format. Refuses the whole cycle if any word writes outside
+* dac_addr_writable()'s allow-list. See spi_frame_rw() for the edge timing and
+* what `sample_sdo` returns. */
+static uint32_t spi_cycle(struct aylp_parport_dac_data *data,
+	const struct spi_word *words, size_t n, bool crc_frame,
+	bool sample_sdo)
+{
+	uint32_t frames[AYLP_PARPORT_MAX_LANES];
+	uint8_t sclk = (uint8_t)(1u << data->sclk_bit);
+	uint8_t sync = (uint8_t)(1u << data->sync_bit);
+	uint8_t sdin = 0;	// every SDIN pin on the bus
+	if (is_dual(data)) {
+		for (int l = 0; l < data->n_lanes; l++)
+			sdin |= (uint8_t)(1u << data->lane_bits[l]);
+	} else {
+		sdin = (uint8_t)(1u << data->sdin_bit);
+	}
+	int nbits = crc_frame ? 32 : 24;
+	for (size_t w = 0; w < n; w++) {
+		uint32_t content = words[w].content;
+		uint8_t addr = (uint8_t)((content >> 16) & 0x3F);
+		if (UNLIKELY(!(content >> 23)
+		&& !dac_addr_writable(data, addr))) {
+			log_error("parport_dac: refusing to write register "
+				"0x%02x -- not in this DAC's register map, so "
+				"it's a reserved/undocumented location; this "
+				"frame was NOT sent", addr);
+			return 0;
+		}
+		frames[w] = content;
+		// with `crc` on, the same 24 bits move up to fill bits 31-8 of
+		// a 32-bit cycle, with an 8-bit CRC over those 24 bits (MSB
+		// first) appended in bits 7-0 (SLASEH2A 8.5.3, Table 8-4) --
+		// see crc8_atm()'s doc comment for its exact parameters
+		if (UNLIKELY(crc_frame)) {
+			uint8_t buf[3] = {
+				(uint8_t)(content >> 16),
+				(uint8_t)(content >> 8),
+				(uint8_t)content,
+			};
+			frames[w] = (content << 8) | crc8_atm(buf, sizeof buf);
+		}
+	}
+	// other data pins keep whatever they were left at
+	uint8_t base = data->data_shadow & (uint8_t)~(sclk | sdin | sync);
+	uint32_t rx = 0;
+
+	pp_write_data(data, base | sync | sclk);	// idle
+	pp_write_data(data, base | sclk);		// SYNC low: cycle start
+	for (int i = nbits - 1; i >= 0; i--) {
+		uint8_t bits = 0;
+		for (size_t w = 0; w < n; w++)
+			if ((frames[w] >> i) & 1) bits |= words[w].pin_mask;
+		pp_write_data(data, base | sclk | bits);
+		pp_write_data(data, base | bits);	// falling edge samples
+		if (UNLIKELY(sample_sdo))
+			rx = (rx << 1) | (((uint32_t)(pp_read_status(data)
+				>> data->ack_status_bit) & 1u)
+				^ (data->sdo_invert ? 1u : 0u));
+	}
+	pp_write_data(data, base | sclk);
+	pp_write_data(data, base | sync | sclk);	// SYNC high: cycle end
+	return rx;
+}
+
 /** Emit one 24-bit DAC81404 access cycle by bit-banging the DB25 data pins,
 * optionally reading SDO back over the status register at the same time.
-* Refuses (logs and returns without sending) any write outside
-* dac_addr_writable()'s allow-list.
+* `channel` picks whose SDIN lane it goes out on, which only matters on the
+* dual DAC81401 board. See spi_cycle(), which does the work.
 *
 * SDIN is sampled on SCLK falling edges and the cycle is bracketed by SYNC
 * going low and back high (SLASEH2A 8.5.1), so each bit costs two stores: one
@@ -666,61 +846,34 @@ static bool dac_addr_readable(uint8_t addr)
 * this card (not in the DAC datasheet at all). dac_write_and_verify()
 * cross-checks the echoed R/W+address before trusting the data for exactly
 * that reason. */
-static uint32_t spi_frame_rw(struct aylp_parport_dac_data *data, bool read,
-	uint8_t addr, uint16_t value, bool sample_sdo)
+static uint32_t spi_frame_rw(struct aylp_parport_dac_data *data, int channel,
+	bool read, uint8_t addr, uint16_t value, bool sample_sdo)
 {
-	if (UNLIKELY(!read && !dac_addr_writable(addr))) {
-		log_error("parport_dac: refusing to write register 0x%02x -- "
-			"not in the SLASEH2A 8.6 register map, so it's a "
-			"reserved/undocumented location; this frame was NOT "
-			"sent", addr & 0x3F);
-		return 0;
-	}
-	uint8_t sclk = (uint8_t)(1u << data->sclk_bit);
-	uint8_t sdin = (uint8_t)(1u << data->sdin_bit);
-	uint8_t sync = (uint8_t)(1u << data->sync_bit);
-	// bit 23 = R/W (0 = write, 1 = read), bit 22 don't care, bits 21-16
-	// = address, bits 15-0 = data (don't care on a read command)
-	uint32_t content = ((uint32_t)(read ? 1 : 0) << 23)
-		| ((uint32_t)(addr & 0x3F) << 16) | value;
-	// with `crc` on, the same 24 bits move up to fill bits 31-8 of a
-	// 32-bit cycle, with an 8-bit CRC over those 24 bits (MSB first)
-	// appended in bits 7-0 (SLASEH2A 8.5.3, Table 8-4) -- see
-	// crc8_atm()'s doc comment for the caveat on its exact parameters
-	uint32_t frame = content;
-	int nbits = 24;
-	if (UNLIKELY(data->crc_active)) {
-		uint8_t buf[3] = {
-			(uint8_t)(content >> 16),
-			(uint8_t)(content >> 8),
-			(uint8_t)content,
-		};
-		frame = (content << 8) | crc8_atm(buf, sizeof buf);
-		nbits = 32;
-	}
-	// other data pins keep whatever they were left at
-	uint8_t base = data->data_shadow & (uint8_t)~(sclk | sdin | sync);
-	uint32_t rx = 0;
-
-	pp_write_data(data, base | sync | sclk);	// idle
-	pp_write_data(data, base | sclk);		// SYNC low: cycle start
-	for (int i = nbits - 1; i >= 0; i--) {
-		uint8_t bit = (frame >> i) & 1 ? sdin : 0;
-		pp_write_data(data, base | sclk | bit);
-		pp_write_data(data, base | bit);	// falling edge samples
-		if (UNLIKELY(sample_sdo))
-			rx = (rx << 1) | ((uint32_t)(pp_read_status(data)
-				>> data->ack_status_bit) & 1u);
-	}
-	pp_write_data(data, base | sclk);
-	pp_write_data(data, base | sync | sclk);	// SYNC high: cycle end
-	return rx;
+	struct spi_word word = {
+		.pin_mask = sdin_mask(data, channel),
+		.content = spi_content(read, addr, value),
+	};
+	return spi_cycle(data, &word, 1, data->crc_active, sample_sdo);
 }
 
-static inline void spi_frame(struct aylp_parport_dac_data *data, uint8_t addr,
-	uint16_t value)
+static inline void spi_frame(struct aylp_parport_dac_data *data, int channel,
+	uint8_t addr, uint16_t value)
 {
-	spi_frame_rw(data, false, addr, value, false);
+	spi_frame_rw(data, channel, false, addr, value, false);
+}
+
+/** Write the same value to the same register of every DAC in lane_bits, in one
+* cycle. Dual DAC81401 board only. */
+static void spi_frame_all_lanes(struct aylp_parport_dac_data *data,
+	uint8_t addr, uint16_t value, bool crc_frame)
+{
+	struct spi_word words[AYLP_PARPORT_MAX_LANES];
+	for (int l = 0; l < data->n_lanes; l++) {
+		words[l].pin_mask = sdin_mask(data, l);
+		words[l].content = spi_content(false, addr, value);
+	}
+	spi_cycle(data, words, (size_t)data->n_lanes, crc_frame, false);
+	data->diag_frames++;
 }
 
 /** Hand one sample to the RP2040/RP2350 bridge: low byte, clock high, high
@@ -748,6 +901,10 @@ enum verify_result {
 /** Write `value` to `addr` and check over SDO/ACK that it landed. `label` is
 * only for log messages.
 *
+* On the dual DAC81401 board every SDO is wired-OR onto one line. Only
+* `channel`'s DAC is addressed here; the others are sent NOPs, and a NOP's echo
+* is all zeros, which is what a released line reads as.
+*
 * How much can be checked depends on the register, because half of the
 * DAC81404's map is write-only (SLASEH2A table 8-7 TYPE column, see
 * dac_addr_readable()):
@@ -774,17 +931,19 @@ enum verify_result {
 * whether that's worth announcing (a one-shot init write vs. a per-loop
 * channel write have very different answers to that). */
 static enum verify_result spi_write_verified(struct aylp_parport_dac_data *data,
-	uint8_t addr, uint16_t value, const char *label)
+	int channel, uint8_t addr, uint16_t value, const char *label)
 {
-	bool readable = dac_addr_readable(addr);
+	bool readable = dac_addr_readable(data, addr);
 	// only the last frame's answer is ever read, so only it needs to pay
 	// for sampling the (non-posted, comparatively expensive) status reads
-	spi_frame_rw(data, false, addr, value, false);		// the real write
+	spi_frame_rw(data, channel, false, addr, value, false);	// the real write
 	if (readable) {
-		spi_frame_rw(data, true, addr, 0x0000, false);	// read command
+		// read command
+		spi_frame_rw(data, channel, true, addr, 0x0000, false);
 		data->diag_frames++;
 	}
-	uint32_t rx = spi_frame_rw(data, false, DAC_REG_NOP, 0x0000, true);
+	uint32_t rx = spi_frame_rw(data, channel, false, DAC_REG_NOP, 0x0000,
+		true);
 	data->diag_frames += 2;
 	// the echoed cycle is the read command for a readable register, and
 	// the write itself for a write-only one
@@ -861,25 +1020,26 @@ static enum verify_result spi_write_verified(struct aylp_parport_dac_data *data,
 * run once at init, unlike the per-channel writes below, so that's useful
 * rather than spammy), otherwise a plain unverified write. */
 static void dac_write_checked(struct aylp_parport_dac_data *data,
-	uint8_t addr, uint16_t value, const char *label)
+	int channel, uint8_t addr, uint16_t value, const char *label)
 {
 	if (UNLIKELY(data->verify)) {
-		switch (spi_write_verified(data, addr, value, label)) {
+		switch (spi_write_verified(data, channel, addr, value,
+			label)) {
 		case VERIFY_OK:
 			log_info("parport_dac: %s write confirmed by SDO/ACK "
 				"readback: 0x%04x", label, value);
 			break;
 		case VERIFY_ECHO_OK:
 			log_info("parport_dac: %s write acknowledged by SDO/ACK "
-				"(R/W+address echo for 0x%04x); SLASEH2A table "
-				"8-7 types this register W, so its contents "
-				"cannot be read back to compare", label, value);
+				"(R/W+address echo for 0x%04x); this register "
+				"is write-only, so its contents cannot be read "
+				"back to compare", label, value);
 			break;
 		default:
 			break;
 		}
 	} else {
-		spi_frame(data, addr, value);
+		spi_frame(data, channel, addr, value);
 		data->diag_frames++;
 	}
 	/* Optionally complete these rare configuration frames before
@@ -896,8 +1056,9 @@ static void dac_write_and_verify(struct aylp_parport_dac_data *data,
 {
 	char label[24];
 	snprintf(label, sizeof label, "channel %d", channel);
-	uint8_t addr = (uint8_t)(DAC_REG_DAC0 + channel);
-	enum verify_result r = spi_write_verified(data, addr, code, label);
+	uint8_t addr = dac_code_reg(data, channel);
+	enum verify_result r = spi_write_verified(data, channel, addr, code,
+		label);
 	if ((r != VERIFY_OK && r != VERIFY_ECHO_OK)
 	|| data->verify_confirmed[channel])
 		return;
@@ -1037,13 +1198,20 @@ static bool dac_change_range(struct aylp_parport_dac_data *data, size_t i,
 	data->range_codes[i] = dac_ranges[new_idx].code;
 	data->vmin[i] = dac_ranges[new_idx].vmin;
 	data->vmax[i] = dac_ranges[new_idx].vmax;
-	data->dacrange_shadow &= (uint16_t)~(0xFu << (4 * ch));
-	data->dacrange_shadow |= (uint16_t)
-		((dac_ranges[new_idx].code & 0xF) << (4 * ch));
+	uint16_t dacrange;
+	if (is_dual(data)) {
+		// each DAC81401 has its own DACRANGE, with one field
+		dacrange = (uint16_t)(dac_ranges[new_idx].code & 0xF);
+	} else {
+		data->dacrange_shadow &= (uint16_t)~(0xFu << (4 * ch));
+		data->dacrange_shadow |= (uint16_t)
+			((dac_ranges[new_idx].code & 0xF) << (4 * ch));
+		dacrange = data->dacrange_shadow;
+	}
 	// this write moves the output, so it is subject to tDACWAIT like any
 	// other output update
 	dac_update_wait(data);
-	spi_frame(data, DAC_REG_DACRANGE, data->dacrange_shadow);
+	spi_frame(data, ch, DAC_REG_DACRANGE, dacrange);
 	data->diag_frames++;
 	data->diag_range_changes++;
 	data->last_update_ns = monotonic_ns();
@@ -1101,7 +1269,7 @@ static void dac_write_channel(struct aylp_parport_dac_data *data, int channel,
 				data->last_update_ns = monotonic_ns();
 			return;
 		}
-		spi_frame(data, (uint8_t)(DAC_REG_DAC0 + channel), code);
+		spi_frame(data, channel, dac_code_reg(data, channel), code);
 	} else {
 		pico_frame(data, channel, code);
 	}
@@ -1126,9 +1294,146 @@ static void dac_soft_ldac(struct aylp_parport_dac_data *data)
 	// this is the only thing that moves an output in synchronous mode, so
 	// it is the event tDACWAIT applies to
 	dac_update_wait(data);
-	spi_frame(data, DAC_REG_TRIGGER, DAC_TRIGGER_SOFT_LDAC);
+	// channel 0: only the quad DAC gets here, and it has a single SDIN
+	spi_frame(data, 0, DAC_REG_TRIGGER, DAC_TRIGGER_SOFT_LDAC);
 	data->diag_frames++;
 	data->last_update_ns = monotonic_ns();
+}
+
+// ---------------------------------------------------------------------------
+// dual DAC81401 board
+
+/** Send the current code (last_codes) of every output flagged in `pending`, in
+* one frame, so they all step on the same SYNC rising edge. With `verify`, each
+* is then re-sent and checked on its own: they share a return line, so the
+* first frame's echoes would be on top of each other, and re-writing the code
+* an output already has doesn't move it. */
+static void dual_write_codes(struct aylp_parport_dac_data *data,
+	const bool *pending)
+{
+	struct spi_word words[AYLP_PARPORT_MAX_LANES];
+	size_t n = 0;
+	for (size_t i = 0; i < data->n_outputs; i++) {
+		if (!pending[i]) continue;
+		words[n].pin_mask = sdin_mask(data, data->channels[i]);
+		words[n].content = spi_content(false, DAC_REG_DAC0,
+			(uint16_t)data->last_codes[i]);
+		n++;
+	}
+	if (!n) return;
+	dac_update_wait(data);
+	spi_cycle(data, words, n, data->crc_active, false);
+	data->diag_frames++;
+	data->last_update_ns = monotonic_ns();
+	if (LIKELY(!data->verify)) return;
+	for (size_t i = 0; i < data->n_outputs; i++)
+		if (pending[i])
+			dac_write_channel(data, data->channels[i],
+				(uint16_t)data->last_codes[i]);
+}
+
+/** FAULT is active-low and shared by every DAC on the bus. */
+static inline bool dual_fault_low(struct aylp_parport_dac_data *data)
+{
+	return !((pp_read_status(data) >> data->fault_status_bit) & 1u);
+}
+
+/** Look at FAULT, and if it is low put every DAC back where it should be and
+* reset the alarm. The usual cause is a frame whose CRC failed, which that DAC
+* ignored. Which frame and which DAC is unknown without reading each STATUS,
+* so re-send both the range and the code of all of them; anything that did
+* land the first time doesn't change. If FAULT stays low (over-temperature, or
+* no power on the board) say so once and retry only every diag period. */
+static void dual_check_fault(struct aylp_parport_dac_data *data, double now)
+{
+	if (LIKELY(!dual_fault_low(data))) {
+		if (UNLIKELY(data->fault_stuck)) {
+			data->fault_stuck = false;
+			log_info("parport_dac: FAULT released");
+		}
+		return;
+	}
+	if (data->fault_stuck && now < data->fault_retry_t) return;
+	data->diag_faults++;
+
+	struct spi_word words[AYLP_PARPORT_MAX_LANES];
+	bool all[AYLP_PARPORT_MAX_LANES];
+	for (size_t i = 0; i < data->n_outputs; i++) {
+		words[i].pin_mask = sdin_mask(data, data->channels[i]);
+		words[i].content = spi_content(false, DAC_REG_DACRANGE,
+			(uint16_t)(data->range_codes[i] & 0xF));
+		all[i] = data->last_codes[i] >= 0;
+	}
+	dac_update_wait(data);
+	spi_cycle(data, words, data->n_outputs, data->crc_active, false);
+	data->diag_frames++;
+	data->last_update_ns = monotonic_ns();
+	dual_write_codes(data, all);
+	spi_frame_all_lanes(data, DAC_REG_TRIGGER, DAC_TRIGGER_ALM_RESET,
+		data->crc_active);
+
+	if (!dual_fault_low(data)) {
+		data->fault_stuck = false;
+		return;
+	}
+	if (!data->fault_stuck)
+		log_error("parport_dac: FAULT is still low after re-sending "
+			"every DAC and resetting the alarm -- over-temperature, "
+			"no power on the DAC board, a CRC mismatch on every "
+			"frame, or a wrong fault_status_bit (%d)",
+			data->fault_status_bit);
+	data->fault_stuck = true;
+	data->fault_retry_t = now + PARPORT_DAC_DIAG_PERIOD;
+}
+
+/** dac_configure() for the dual DAC81401 board: the same sequence, per DAC and
+* without the registers this part doesn't have (SLASEH4A table 7-2). DACs in
+* lane_bits that no output uses are reset and left powered down. */
+static void dual_configure(struct aylp_parport_dac_data *data)
+{
+	if (data->reset_at_init) {
+		// Always in the 32-bit format: a DAC in CRC mode (left there by
+		// a previous run) ignores a 24-bit frame, while one that isn't
+		// ignores the 8 extra bits (SLASEH4A 6.5.1). So this one frame
+		// resets either.
+		spi_frame_all_lanes(data, DAC_REG_TRIGGER,
+			DAC_TRIGGER_SOFT_RESET, true);
+		data->crc_active = false;
+		// communication is valid 1 ms after a reset
+		struct timespec ts = {0, 5000000};	// 5 ms
+		nanosleep(&ts, NULL);
+	}
+	uint16_t spiconfig = DAC_SPICONFIG_ACTIVE
+		| (data->crc ? SPICONFIG_CRC_EN_BIT : 0);
+	if (!data->verify) spiconfig &= (uint16_t)~SPICONFIG_SDO_EN_BIT;
+	if (data->crc) {
+		// Turning CRC on has to go out in the old format -- see
+		// dac_configure(). Every DAC must be switched before our own
+		// framing changes, so that is a loop of its own.
+		for (size_t i = 0; i < data->n_outputs; i++)
+			spi_frame(data, data->channels[i], DAC_REG_SPICONFIG,
+				spiconfig);
+		data->diag_frames += (long)data->n_outputs;
+		data->crc_active = true;
+	}
+	for (size_t i = 0; i < data->n_outputs; i++) {
+		int ch = data->channels[i];
+		char label[32];
+		snprintf(label, sizeof label, "channel %d SPICONFIG", ch);
+		dac_write_checked(data, ch, DAC_REG_SPICONFIG, spiconfig,
+			label);
+		snprintf(label, sizeof label, "channel %d GENCONFIG", ch);
+		dac_write_checked(data, ch, DAC_REG_GENCONFIG,
+			data->ref_external ? DAC_GENCONFIG_REF_OFF
+			: DAC_GENCONFIG_REF_ON, label);
+		snprintf(label, sizeof label, "channel %d DACRANGE", ch);
+		dac_write_checked(data, ch, DAC_REG_DACRANGE,
+			(uint16_t)(data->range_codes[i] & 0xF), label);
+		// one output per DAC, so only bit 0 means anything
+		snprintf(label, sizeof label, "channel %d DACPWDWN", ch);
+		dac_write_checked(data, ch, DAC_REG_DACPWDWN,
+			DAC_PWDWN_NONE & (uint16_t)~1u, label);
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -1261,7 +1566,7 @@ static int open_ppdev(struct aylp_parport_dac_data *data)
 	return 0;
 }
 
-/** Bring the DAC81404 up: device active, reference on, asynchronous update,
+/** Bring the DAC81404 up: device active, reference chosen, update mode set,
 * ranges set, the configured channels powered. After a power-on or reset the
 * device, its reference and all four output amplifiers are powered down
 * (SLASEH2A 8.4.1), so skipping this leaves the outputs clamped to ground
@@ -1274,7 +1579,7 @@ static void dac_configure(struct aylp_parport_dac_data *data)
 		// them all "W", reset 0000h), so reading SOFT-RESET back
 		// afterward is not expected to still show the 1010b we sent
 		// -- a "mismatch" here would be a false alarm, not signal
-		spi_frame(data, DAC_REG_TRIGGER, DAC_TRIGGER_SOFT_RESET);
+		spi_frame(data, 0, DAC_REG_TRIGGER, DAC_TRIGGER_SOFT_RESET);
 		data->diag_frames++;
 		// SLASEH2A 8.3.5: a soft reset is a POR event, and
 		// "communication with the device is valid only after a 1 ms
@@ -1303,13 +1608,14 @@ static void dac_configure(struct aylp_parport_dac_data *data)
 		// plain, switch our own framing, then re-issue it -- writing
 		// the same value twice is harmless, and the second one is in
 		// the format the device now expects, so it can be verified.
-		spi_frame(data, DAC_REG_SPICONFIG, spiconfig);
+		spi_frame(data, 0, DAC_REG_SPICONFIG, spiconfig);
 		data->diag_frames++;
 		data->crc_active = true;
 	}
-	dac_write_checked(data, DAC_REG_SPICONFIG, spiconfig, "SPICONFIG");
-	dac_write_checked(data, DAC_REG_GENCONFIG, DAC_GENCONFIG_REF_ON,
-		"GENCONFIG");
+	dac_write_checked(data, 0, DAC_REG_SPICONFIG, spiconfig, "SPICONFIG");
+	dac_write_checked(data, 0, DAC_REG_GENCONFIG,
+		data->ref_external ? DAC_GENCONFIG_REF_OFF
+		: DAC_GENCONFIG_REF_ON, "GENCONFIG");
 	// Update mode, per channel. Asynchronous (bit clear) moves the output
 	// on the DACx write's own SYNC rising edge; synchronous (bit set)
 	// holds it in the buffer register until dac_soft_ldac() fires, so
@@ -1322,7 +1628,7 @@ static void dac_configure(struct aylp_parport_dac_data *data)
 	if (data->sync_update)
 		for (size_t i = 0; i < data->n_outputs; i++)
 			syncconfig |= (uint16_t)(1u << data->channels[i]);
-	dac_write_checked(data, DAC_REG_SYNCCONFIG, syncconfig, "SYNCCONFIG");
+	dac_write_checked(data, 0, DAC_REG_SYNCCONFIG, syncconfig, "SYNCCONFIG");
 	// DACRANGE holds all four channels' nibbles; channels this stage does
 	// not drive keep the reset value (0 = 0 to 5 V)
 	uint16_t ranges = 0;
@@ -1333,7 +1639,7 @@ static void dac_configure(struct aylp_parport_dac_data *data)
 	// auto-ranging has to re-send all four nibbles to change one, and
 	// there is nothing to read back to reconstruct the others from.
 	data->dacrange_shadow = ranges;
-	dac_write_checked(data, DAC_REG_DACRANGE, ranges, "DACRANGE");
+	dac_write_checked(data, 0, DAC_REG_DACRANGE, ranges, "DACRANGE");
 	// Power up only the channels this stage drives. The rest keep their
 	// reset PWDWN bit and stay clamped to ground through the internal
 	// 10 kohm (SLASEH2A 8.4.1) -- powering all four on unconditionally
@@ -1341,7 +1647,7 @@ static void dac_configure(struct aylp_parport_dac_data *data)
 	uint16_t pwdwn = DAC_PWDWN_NONE;
 	for (size_t i = 0; i < data->n_outputs; i++)
 		pwdwn &= (uint16_t)~(1u << data->channels[i]);
-	dac_write_checked(data, DAC_REG_DACPWDWN, pwdwn, "DACPWDWN");
+	dac_write_checked(data, 0, DAC_REG_DACPWDWN, pwdwn, "DACPWDWN");
 }
 
 int parport_dac_init(struct aylp_device *self)
@@ -1365,9 +1671,12 @@ int parport_dac_init(struct aylp_device *self)
 	data->unbind = true;
 	data->probe = true;
 	data->pp_fd = -1;
+	data->board = AYLP_PARPORT_BOARD_DAC81404;
 	data->sclk_bit = 0;
-	data->sdin_bit = 1;
-	data->sync_bit = 2;
+	// -1: not given, filled in once the board is known
+	data->sdin_bit = -1;
+	data->sync_bit = -1;
+	data->fault_status_bit = SPP_STATUS_ERROR_DEFAULT;
 	data->clk_ctrl_bit = 0;
 	data->chan_ctrl_shift = 1;
 	data->reset_at_init = true;
@@ -1386,6 +1695,9 @@ int parport_dac_init(struct aylp_device *self)
 	struct json_object *scale_val = NULL, *offset_val = NULL;
 	struct json_object *delay_val = NULL, *range_val = NULL;
 	struct json_object *range_max_val = NULL;
+	struct json_object *lanes_val = NULL;
+	// tri-state, because the defaults depend on the board: -1 = not given
+	int ref_external = -1, sdo_invert = -1, fault_check = -1;
 
 	if (self->params) {
 		json_object_object_foreach(self->params, key, val) {
@@ -1412,6 +1724,42 @@ int parport_dac_init(struct aylp_device *self)
 						"\"spi\" or \"pico\"");
 					return -1;
 				}
+			} else if (!strcmp(key, "board")) {
+				const char *s = json_object_get_string(val);
+				if (s && !strcmp(s, "dac81404")) {
+					data->board =
+						AYLP_PARPORT_BOARD_DAC81404;
+				} else if (s && !strcmp(s, "dual_dac81401")) {
+					data->board =
+					AYLP_PARPORT_BOARD_DUAL_DAC81401;
+				} else {
+					log_error("parport_dac: board must be "
+						"\"dac81404\" (four channels) "
+						"or \"dual_dac81401\" (two, "
+						"written in parallel)");
+					return -1;
+				}
+			} else if (!strcmp(key, "reference")) {
+				const char *s = json_object_get_string(val);
+				if (s && !strcmp(s, "internal")) {
+					ref_external = 0;
+				} else if (s && !strcmp(s, "external")) {
+					ref_external = 1;
+				} else {
+					log_error("parport_dac: reference must "
+						"be \"internal\" or "
+						"\"external\"");
+					return -1;
+				}
+			} else if (!strcmp(key, "lane_bits")) {
+				lanes_val = val;
+			} else if (!strcmp(key, "sdo_invert")) {
+				sdo_invert = json_object_get_boolean(val);
+			} else if (!strcmp(key, "fault_check")) {
+				fault_check = json_object_get_boolean(val);
+			} else if (!strcmp(key, "fault_status_bit")) {
+				data->fault_status_bit =
+					(int)json_object_get_int64(val);
 			} else if (!strcmp(key, "pci")) {
 				xfree(data->pci);
 				data->pci = xstrdup(json_object_get_string(val));
@@ -1497,6 +1845,73 @@ int parport_dac_init(struct aylp_device *self)
 		}
 	}
 
+	bool dual = is_dual(data);
+	int max_channel = 3;
+	if (dual) {
+		if (data->link != AYLP_PARPORT_LINK_SPI) {
+			log_error("parport_dac: board \"dual_dac81401\" needs "
+				"link \"spi\"");
+			return -1;
+		}
+		if (data->sdin_bit >= 0) {
+			log_error("parport_dac: sdin_bit doesn't apply to the "
+				"dual_dac81401 board, which has one SDIN per "
+				"DAC -- set lane_bits instead");
+			return -1;
+		}
+		if (data->sync_bit < 0) data->sync_bit = 1;
+		size_t lanes = lanes_val ? val_count(lanes_val) : 2;
+		if (lanes < 1 || lanes > AYLP_PARPORT_MAX_LANES) {
+			log_error("parport_dac: lane_bits must have 1 to %d "
+				"entries", AYLP_PARPORT_MAX_LANES);
+			return -1;
+		}
+		data->n_lanes = (int)lanes;
+		for (size_t l = 0; l < lanes; l++) {
+			int bit = val_int_at(lanes_val, l, 2 + (int)l);
+			bool clash = bit < 0 || bit > 7
+				|| bit == data->sclk_bit
+				|| bit == data->sync_bit;
+			for (size_t k = 0; k < l; k++)
+				if (data->lane_bits[k] == bit) clash = true;
+			if (clash) {
+				log_error("parport_dac: lane_bits must be "
+					"different data pins 0-7, and none of "
+					"them SCLK (%d) or SYNC (%d); got %d",
+					data->sclk_bit, data->sync_bit, bit);
+				return -1;
+			}
+			data->lane_bits[l] = bit;
+		}
+		max_channel = data->n_lanes - 1;
+		if (data->sync_update) {
+			log_info("parport_dac: sync_update is redundant on the "
+				"dual_dac81401 board: every channel is in the "
+				"same frame and updates together anyway");
+			data->sync_update = false;
+		}
+		if (data->fault_status_bit < 0 || data->fault_status_bit > 7) {
+			log_error("parport_dac: fault_status_bit must be 0-7");
+			return -1;
+		}
+	} else {
+		if (lanes_val || fault_check > 0) {
+			log_error("parport_dac: lane_bits and fault_check need "
+				"board \"dual_dac81401\"");
+			return -1;
+		}
+		if (data->sdin_bit < 0) data->sdin_bit = 1;
+		if (data->sync_bit < 0) data->sync_bit = 2;
+	}
+	if (ref_external >= 0 && data->link != AYLP_PARPORT_LINK_SPI) {
+		log_error("parport_dac: reference is only meaningful on the "
+			"spi link; the pico bridge owns the DAC's init");
+		return -1;
+	}
+	data->ref_external = ref_external < 0 ? dual : ref_external;
+	data->sdo_invert = sdo_invert < 0 ? dual : sdo_invert;
+	data->fault_check = fault_check < 0 ? dual && data->crc : fault_check;
+
 	// expand the per-channel params; the number of outputs is the longest
 	// array given, and scalars are broadcast to every channel
 	size_t n = val_count(ch_val);
@@ -1525,9 +1940,10 @@ int parport_dac_init(struct aylp_device *self)
 	data->shrink_count  = xcalloc(n, sizeof *data->shrink_count);
 	for (size_t i = 0; i < n; i++) {
 		data->channels[i] = val_int_at(ch_val, i, 0);
-		if (data->channels[i] < 0 || data->channels[i] > 3) {
-			log_error("parport_dac: channel must be 0-3 "
-				"(0=DACA .. 3=DACD)");
+		if (data->channels[i] < 0 || data->channels[i] > max_channel) {
+			log_error("parport_dac: channel must be 0-%d (%s)",
+				max_channel, dual ? "an index into lane_bits"
+				: "0=DACA .. 3=DACD");
 			return -1;
 		}
 		data->indices[i] = val_int_at(idx_val, i, 0);
@@ -1615,7 +2031,10 @@ int parport_dac_init(struct aylp_device *self)
 			"nothing -- it only matters for simultaneous updates "
 			"across two or more channels");
 	if (data->link == AYLP_PARPORT_LINK_SPI) {
-		int bits[] = {data->sclk_bit, data->sdin_bit, data->sync_bit};
+		// the lanes were checked above; any one stands in for SDIN here
+		int bits[] = {data->sclk_bit,
+			dual ? data->lane_bits[0] : data->sdin_bit,
+			data->sync_bit};
 		for (size_t i = 0; i < 3; i++) {
 			if (bits[i] < 0 || bits[i] > 7) {
 				log_error("parport_dac: sclk_bit, sdin_bit and "
@@ -1671,14 +2090,34 @@ int parport_dac_init(struct aylp_device *self)
 
 	// in the spi link we own the DAC's configuration; in the pico link the
 	// bridge firmware has already done it and only takes samples
-	if (data->link == AYLP_PARPORT_LINK_SPI) dac_configure(data);
+	if (dual) {
+		dual_configure(data);
+		// a rejected configuration frame isn't something
+		// dual_check_fault() repairs, so give the whole sequence one
+		// more go
+		if (data->fault_check && data->reset_at_init
+		&& dual_fault_low(data)) {
+			log_warn("parport_dac: FAULT is low after configuring "
+				"the DACs; configuring them again");
+			dual_configure(data);
+		}
+	}
+	else if (data->link == AYLP_PARPORT_LINK_SPI) dac_configure(data);
 	// park every channel at its bias before the loop starts, so the mirror
 	// doesn't see a step when the first command lands
 	for (size_t i = 0; i < data->n_outputs; i++) {
 		int code = volts_to_code(data->offsets[i],
 			data->vmin[i], data->vmax[i]);
-		dac_write_channel(data, data->channels[i], (uint16_t)code);
+		if (!dual)
+			dac_write_channel(data, data->channels[i],
+				(uint16_t)code);
 		data->last_codes[i] = code;
+	}
+	if (dual) {
+		bool all[AYLP_PARPORT_MAX_LANES];
+		for (size_t i = 0; i < data->n_outputs; i++) all[i] = true;
+		dual_write_codes(data, all);
+		if (data->fault_check) dual_check_fault(data, monotonic_s());
 	}
 	// in synchronous mode those writes only filled buffer registers; without
 	// this the outputs would sit at their power-up level and the first
@@ -1695,14 +2134,26 @@ int parport_dac_init(struct aylp_device *self)
 			: "pico bridge",
 		data->backend == AYLP_PARPORT_MMIO ? "mmio" : "ppdev",
 		data->n_outputs,
-		data->sync_update ? "synchronous (SOFT-LDAC)" : "asynchronous",
+		dual ? "parallel (one frame)" : data->sync_update
+			? "synchronous (SOFT-LDAC)" : "asynchronous",
 		data->verify ? ", verifying every write over SDO/ACK "
 			"(unconfirmed protocol assumption -- watch for "
 			"echo-mismatch warnings)" : "");
+	if (data->link == AYLP_PARPORT_LINK_SPI)
+		log_info("parport_dac: board %s, %s reference",
+			dual ? "dual_dac81401" : "dac81404",
+			data->ref_external ? "external" : "internal");
 	for (size_t i = 0; i < data->n_outputs; i++) {
-		log_info("parport_dac:   channel=%d (DAC%c) index=%d scale=%g "
+		char where[32];
+		if (dual)
+			snprintf(where, sizeof where, "SDIN on D%d",
+				data->lane_bits[data->channels[i]]);
+		else
+			snprintf(where, sizeof where, "DAC%c",
+				'A' + data->channels[i]);
+		log_info("parport_dac:   channel=%d (%s) index=%d scale=%g "
 			"offset=%g range=%g..%g V", data->channels[i],
-			'A' + data->channels[i], data->indices[i],
+			where, data->indices[i],
 			data->scales[i], data->offsets[i],
 			data->vmin[i], data->vmax[i]);
 		if (data->range_max_idx[i] != data->range_base_idx[i]) {
@@ -1732,6 +2183,8 @@ int parport_dac_proc(struct aylp_device *self, struct aylp_state *state)
 	// load, and firing the trigger anyway would spend a frame re-latching
 	// the values the outputs already hold.
 	bool wrote_any = false;
+	// dual DAC81401 board: outputs waiting for the shared frame
+	bool pending[AYLP_PARPORT_MAX_LANES] = {false};
 
 	for (size_t i = 0; i < data->n_outputs; i++) {
 		int idx = data->indices[i];
@@ -1779,7 +2232,11 @@ int parport_dac_proc(struct aylp_device *self, struct aylp_state *state)
 			data->diag_skips++;
 			continue;
 		}
-		dac_write_channel(data, data->channels[i], (uint16_t)code);
+		if (is_dual(data))
+			pending[i] = true;
+		else
+			dac_write_channel(data, data->channels[i],
+				(uint16_t)code);
 		data->last_codes[i] = code;
 		wrote_any = true;
 		log_trace("parport_dac: ch%d cmd=%g -> code %d (%.4f V)",
@@ -1793,6 +2250,10 @@ int parport_dac_proc(struct aylp_device *self, struct aylp_state *state)
 	// out-of-range index that breaks out early still latches the channels
 	// that did get written, instead of stranding them in their buffers.
 	if (UNLIKELY(data->sync_update) && wrote_any) dac_soft_ldac(data);
+	if (is_dual(data)) {
+		dual_write_codes(data, pending);
+		if (data->fault_check) dual_check_fault(data, now);
+	}
 
 	if (UNLIKELY(!data->diag_t0)) data->diag_t0 = now;
 	double dt = now - data->diag_t0;
@@ -1818,6 +2279,11 @@ int parport_dac_proc(struct aylp_device *self, struct aylp_state *state)
 			log_info("parport_dac: %.0f frames/s | %.0f skips/s |%s",
 				data->diag_frames / dt, data->diag_skips / dt,
 				vbuf);
+		}
+		if (UNLIKELY(data->diag_faults)) {
+			log_warn("parport_dac: FAULT went low %ld time(s); "
+				"every DAC was re-sent", data->diag_faults);
+			data->diag_faults = 0;
 		}
 		data->diag_t0 = now;
 		data->diag_frames = data->diag_skips = 0;

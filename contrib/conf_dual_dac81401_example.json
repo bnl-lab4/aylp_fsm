@@ -1,0 +1,47 @@
+{
+	"_comment": [
+		"Dual DAC81401 board (two channels written in parallel) on its own:",
+		"no camera, no controller. OUT1 and OUT2 follow a slow +-1 V sine,",
+		"mirror images of each other. DISCONNECT THE MIRROR before running it.",
+		"Needs root. See doc/devices/parport_dac.md, \"Dual DAC81401 board\"."
+	],
+	"pipeline": [
+		{
+			"uri": "anyloop:test_source",
+			"params": {
+				"type": "vector",
+				"kind": "sine",
+				"size1": 1,
+				"frequency": 0.2,
+				"amplitude": 1.0
+			}
+		},
+		{
+			"uri": "anyloop:parport_dac",
+			"params": {
+				"_board": "dac81404 = the old 4-channel EVM, dual_dac81401 = this board",
+				"board": "dual_dac81401",
+				"_reference": "external when jumper JP8 is fitted, internal when it is open",
+				"reference": "external",
+				"_lane_bits": "data pin of [OUT1, OUT2]: JP2 on D2, JP1 on D3",
+				"lane_bits": [2, 3],
+				"_pci": "check with: lspci -d 125b: -nn",
+				"pci": "0000:06:00.2",
+				"channel": [0, 1],
+				"index": [0, 0],
+				"range": "+-5",
+				"scale": [1, -1],
+				"offset": [0, 0],
+				"crc": true,
+				"_verify": "turn on for bring-up once the SDO bench test in the board README is done",
+				"verify": false,
+				"_delay_ns": "what the replacement card needed with the EVM; try lower on this board",
+				"delay_ns": 1000
+			}
+		},
+		{
+			"uri": "anyloop:delay",
+			"params": {"ns": 1000000}
+		}
+	]
+}
