@@ -3,7 +3,7 @@
 # Intel/AMD). As your normal user:
 #   bash setup/setup_aylp_fsm.sh [ANYLOOP_FOLDER]
 # On a desktop this opens the setup wizard (setup_wizard.py), which runs this
-# script again with --install. Without one (e.g. SSH) it uses ANYLOOP_FOLDER,
+# script again with --install and --calibrate. Without one (e.g. SSH) it uses ANYLOOP_FOLDER,
 # or the anyloop next to this repo, or else downloads anyloop from the main repo.
 #
 # This file also works alone: it then downloads the plugin to
@@ -11,7 +11,7 @@
 #
 # The anyloop source you choose is only read. Everything built goes in this
 # repo (build*, install, run-anyloop.sh), which must stay where it is afterwards.
-# Nothing here drives the DAC.
+# Only --calibrate drives the DAC, and the wizard asks first.
 set -Eeuo pipefail
 [[ $(uname -m) == x86_64 && $EUID != 0 ]] || { echo 'Use 64-bit Intel/AMD Linux, not as root.'; exit 1; }
 github=${AYLP_GITHUB:-https://github.com/bnl-lab4}
@@ -82,14 +82,20 @@ base=$(dirname "$plugin")    # where anyloop and the camera plugin sit alongside
 prefix="$plugin/install"
 plugins="$prefix/lib/anyloop"
 
-build() {    # build SOURCE BUILD_FOLDER
+build() {    # build SOURCE BUILD_FOLDER [MESON_OPTION...]
   local reconfigure=()
   if [[ -f $2/meson-private/coredata.dat ]]; then
     # a build made from another folder cannot be reused
     if [[ $(cat "$2/source-folder" 2>/dev/null) == "$1" ]]; then reconfigure=(--reconfigure)
     else mv "$2" "$2-old-$(date +%Y%m%d-%H%M%S)"; fi
   fi
-  meson setup "${reconfigure[@]}" "$2" "$1" --prefix "$prefix" --libdir lib
+  local options=("$2" "$1" --prefix "$prefix" --libdir lib "${@:3}")
+  if ((${#reconfigure[@]})) && ! meson setup --reconfigure "${options[@]}"; then
+    # a build folder from an older version may not know today's options
+    mv "$2" "$2-old-$(date +%Y%m%d-%H%M%S)"
+    reconfigure=()
+  fi
+  if ((${#reconfigure[@]} == 0)); then meson setup "${options[@]}"; fi
   echo "$1" > "$2/source-folder"
   meson compile -C "$2"
   meson test -C "$2" --print-errorlogs
@@ -124,7 +130,8 @@ install_plugin() {    # install_plugin ANYLOOP CARD DAC; ANYLOOP is a folder or 
   if [[ -e $base/aylp_asi ]]; then echo "Using $base/aylp_asi"
   else download aylp_asi "$asi_version" "$base/aylp_asi"; fi
   # It builds against anyloop's headers; aylp_fsm has its own.
-  [[ -e $base/aylp_asi/libaylp ]] || ln -sfn "$anyloop/libaylp" "$base/aylp_asi/libaylp"
+  # The link may be left from an earlier run with another anyloop.
+  [[ -e $base/aylp_asi/libaylp && ! -L $base/aylp_asi/libaylp ]] || ln -sfn "$anyloop/libaylp" "$base/aylp_asi/libaylp"
 
   step 40 'Building anyloop'
   building="the anyloop in $anyloop does not build as it is. Fix it, choose another one, or download the main one"
@@ -141,14 +148,16 @@ install_plugin() {    # install_plugin ANYLOOP CARD DAC; ANYLOOP is a folder or 
   # Only the program: some versions' own install step writes outside $prefix.
   install -D -m 755 "$plugin/build-anyloop/anyloop" "$prefix/bin/anyloop"
   step 55 'Building the FSM plugin'
-  build "$plugin" "$plugin/build"
+  local sdk="$base/aylp_asi/libasi/lib"
+  build "$plugin" "$plugin/build" -Dasi_sdk_dir="$sdk/x64"
+  [[ -f $plugin/build/asi_source.so ]] || fail 'the camera source was not built'
   meson install -C "$plugin/build"
+  cp -a "$sdk"/x64/libASICamera2.so* "$plugins/"
   step 75 'Building the camera plugin'
   build "$base/aylp_asi" "$plugin/build-camera"
   meson install -C "$plugin/build-camera"
 
   step 85 'Installing the camera USB rules'
-  local sdk="$base/aylp_asi/libasi/lib"
   sudo install -m 644 "$sdk/asi.rules" /etc/udev/rules.d/99-asi.rules
   sudo udevadm control --reload-rules
   sudo udevadm trigger --action=add --subsystem-match=usb --attr-match=idVendor=03c3    # apply to connected cameras
@@ -169,19 +178,24 @@ install_plugin() {    # install_plugin ANYLOOP CARD DAC; ANYLOOP is a folder or 
   else echo "Choose the DAC later: bash $plugin/choose_dac.sh"; fi
   if [[ -n $card ]]; then bash "$plugin/choose_pcie.sh" "$card"
   else echo "Choose the PCIe card later: bash $plugin/choose_pcie.sh"; fi
+  # Which camera could not be asked before now: ZWO's library finds them.
+  local cameras=()
+  mapfile -t cameras < <(python3 "$plugin/contrib/camera_pcie_hardware/list_cameras.py")
+  if ((${#cameras[@]} == 1)); then bash "$plugin/choose_camera.sh" "${cameras[0]}"
+  else echo "${#cameras[@]} cameras connected. Choose one with: bash $plugin/choose_camera.sh"; fi
 
   step 100 'Done'
   if [[ -r /sys/kernel/security/lockdown ]] && ! grep -qF '[none]' /sys/kernel/security/lockdown; then
     echo 'WARNING: the DAC needs kernel lockdown off. Turn off Secure Boot in the BIOS.'
   fi
   echo "Setup finished. Start anyloop with $plugin/run-anyloop.sh"
-  echo 'Check the DAC voltages, then calibrate.'
-  echo 'aylp_asi does not publish timing: use calibrated numerical fs/delay settings.'
+  echo "Steering stays off until you check the DAC voltages and run: bash $plugin/calibrate.sh"
 }
 
 # ---- Start ----
 case ${1:-} in
   --install) install_plugin "${2:-download}" "${3:-}" "${4:-}" ;;
+  --calibrate) exec bash "$plugin/calibrate.sh" "$2" --wizard "$3" ;;
   -*) echo 'Usage: bash setup/setup_aylp_fsm.sh [ANYLOOP_FOLDER]'; exit 1 ;;
   *)
     if [[ -n ${DISPLAY:-}${WAYLAND_DISPLAY:-} ]]; then

@@ -1,0 +1,42 @@
+{
+	"_comment": {
+		"1": "Full-sensor probe: grab 5 frames with the DACs untouched (run it",
+		"2": "with the FSM parked at bias) and locate the beam, to re-derive",
+		"3": "start_x/start_y for the 56x32 configs after any bias or alignment",
+		"4": "change. The coarse channels need ~30 s to stabilize after startup,",
+		"5": "so probe only once the beam has settled at its parked position.",
+		"6": "Read the beam position from data/calibration/run_staging/probe_full.aylp:",
+		"7": "  (parse: 40-byte header per frame -- magic u32, 4x u8, log_dim y/x u64 at offset 8 -- then y*x uint8s)",
+		"8": "start_x = round(beam_x) - 28, start_y = round(beam_y) - 16.",
+		"9": "",
+		"10": "camera_name/width/height are the ASI290MM's full sensor (1936x1096),",
+		"11": "restored 2026-08-06 from the ASI662MM's 1920x1080. When run through",
+		"12": "contrib/calibration-scripts/tools/find_roi.py these three are OVERRIDDEN: find_roi takes the",
+		"13": "camera from steering_par_fsp.json and reads the full-sensor size off",
+		"14": "the camera itself, so they only matter when this config is run by hand."
+	},
+	"pipeline": [
+		{
+			"uri": "file:/usr/local/lib/anyloop/asi_source.so",
+			"params": {
+				"width": 1936,
+				"height": 1096,
+				"start_x": 0,
+				"start_y": 0,
+				"exposure": 400,
+				"gain": 0,
+				"bandwidth": 100,
+				"high_speed": 1
+			}
+		},
+		{
+			"uri": "anyloop:file_sink",
+			"params": { "filename": "data/calibration/run_staging/probe_full.aylp" }
+		},
+		{
+			"_count": "24, not 5. ASIGetVideoData returns the OLDEST queued frame, so the frames right after ASIStartVideoCapture were still taken under the camera's PREVIOUS exposure/gain -- see the skip in asi_probe_grab() in asi_source.c. At count 5 this probe recorded nothing but those stale frames: the beam was invisible however bright it actually was, and the captures came out either flat-dark or flat-bright depending on what the last run had left set. find_roi averages only the tail of this file, so the extra frames are the discard budget.",
+			"uri": "anyloop:stop_after_count",
+			"params": { "count": 24 }
+		}
+	]
+}

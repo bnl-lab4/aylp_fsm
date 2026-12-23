@@ -1,0 +1,2 @@
+option('asi_sdk_dir', type: 'string', value: '',
+	description: 'folder with libASICamera2.so, if it is not installed system-wide')

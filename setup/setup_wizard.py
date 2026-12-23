@@ -2,7 +2,7 @@
 """The setup window. Start it with:  bash setup/setup_aylp_fsm.sh
 
 This file is only the window. setup_aylp_fsm.sh does the work: the wizard runs
-it with --install and follows the log it writes.
+it with --install and then --calibrate, and follows the log it writes.
 """
 import json
 import os
@@ -24,12 +24,16 @@ MAIN_REPO = "github.com/bnl-lab4/anyloop"
 NONE = "None connected"
 DACS = {"2-channel (dual DAC81401 board)": "2channel",
         "4-channel (DAC81404 EVM)": "4channel"}
+BEAMS = {"Continuous, always on  (DC, 0.2 ms exposure)": "dc",
+         "1000 Hz, 20% on  (1 ms exposure)": "1000hz_20pct",
+         "100 Hz, 80% on": "100hz_80pct",
+         "1 Hz, 20% on  (set the beam to continuous first)": "1hz_20pct"}
 BOARDS = {"dual_dac81401": "2channel", "dac81404": "4channel"}
 
 BLUE, DARK, PALE = "#0b5cad", "#083f78", "#cfe2f5"
 WHITE, GREY, LINE = "#ffffff", "#f0f0f0", "#d0d0d0"
 TEXT, MUTED, RED = "#1f1f1f", "#5f5f5f", "#b3261e"
-STEPS = ["Welcome", "Anyloop", "Hardware", "Install", "Finish"]
+STEPS = ["Welcome", "Anyloop", "Hardware", "Install", "Calibrate", "Finish"]
 
 
 def make_style(root):
@@ -69,17 +73,34 @@ def is_fork(folder):
     return (folder / "devices/fsp.c").exists()
 
 
-def usable(folder):
-    """Same test as in setup_aylp_fsm.sh."""
-    return ((folder / "meson.build").is_file() and not is_fork(folder)
-            and (folder / "libaylp/thread_pool.c").is_file())
+def problem_with(folder):
+    """Why the plugin cannot use this anyloop source folder, or "" if it can."""
+    try:
+        meson = (folder / "meson.build").read_text(errors="replace")
+        library = "".join(file.read_text(errors="replace")
+                          for file in (folder / "libaylp").glob("*.c"))
+    except OSError:
+        meson = library = ""
+    if not meson or not library:
+        return "This is not an anyloop source folder."
+    if is_fork(folder):
+        return ("This anyloop already has the FSM devices built in, so it does not need "
+                "the plugin. Choose another one, or download the main one.")
+    # functions the plugin takes from anyloop that older versions lack
+    if any(name not in library for name in ("aylp_type_from_string", "task_enqueue")):
+        return "This anyloop is too old for the plugin."
+    missing = [name for name in re.findall(r"^\s*'((?:libaylp|devices)/[^']+\.c)'", meson, re.M)
+               if not (folder / name).exists()]
+    if missing:
+        return f"This anyloop cannot be built: {missing[0]} is missing."
+    return ""
 
 
 def find_anyloops():
     home, near = Path.home(), ROOT.parent
     places = [near / "anyloop", near / "anyloop-main", home / "anyloop",
               home / "aylp-fsm-system/anyloop", home / "git/anyloop"]
-    return [str(place) for place in dict.fromkeys(places) if usable(place)]
+    return [str(place) for place in dict.fromkeys(places) if not problem_with(place)]
 
 
 def find_hardware():
@@ -102,6 +123,8 @@ class Wizard(tk.Tk):
         self.family = make_style(self)
         self.finished = False
         self.busy = False
+        self.stop = None    # the file that stops the work in progress, if it can be
+        self.calibrated = False
         self.choice = {}
         self.found = find_anyloops()
         given = [str(Path(a).expanduser().resolve()) for a in sys.argv[1:2]]
@@ -164,7 +187,9 @@ class Wizard(tk.Tk):
                             state="normal" if next_ else "disabled")
         self.back.configure(command=back or (lambda: None),
                             state="normal" if back else "disabled")
-        self.cancel.configure(state="disabled" if self.busy or self.finished else "normal")
+        self.cancel.configure(
+            text="Stop" if self.stop else "Cancel",
+            state="disabled" if self.finished or (self.busy and not self.stop) else "normal")
 
     def text(self, text, style="TLabel", pady=(0, 6), parent=None):
         label = ttk.Label(parent or self.body, text=text, style=style,
@@ -175,6 +200,10 @@ class Wizard(tk.Tk):
     def on_cancel(self):
         if self.finished:
             self.destroy()
+        elif self.stop:
+            self.stop.touch()
+            self.cancel.configure(state="disabled")
+            self.status.configure(text="Stopping, and parking the mirror at 0 V...")
         elif self.busy:
             messagebox.showinfo("FSM Plugin Setup", "Setup is working. Stopping now could "
                                 "leave software half installed, so please wait.", parent=self)
@@ -191,7 +220,7 @@ class Wizard(tk.Tk):
         self.text("\u2022  Close anyloop if it is running.\n"
                   "\u2022  Connect the PCIe card and camera you want to use.\n"
                   "\u2022  Make sure this computer is online.")
-        self.text("Setup does not drive the DAC, so the mirror will not move.",
+        self.text("The mirror will not move unless you choose to calibrate at the end.",
                   "Muted.TLabel", (10, 0))
         self.text("Click Next to continue.", pady=(18, 0))
 
@@ -209,7 +238,7 @@ class Wizard(tk.Tk):
             box.bind(event, lambda _: self.source.set("use"))
         ttk.Label(self.body, style="Muted.TLabel", wraplength=480, text=(
             "Its source folder. Setup only reads it and builds a separate copy."
-            if self.found else "None was found. Choose its source folder if you have one.")
+            if self.found else "No suitable one was found. Choose its source folder if you have one.")
                   ).pack(anchor="w", padx=(24, 0), pady=(0, 16))
         ttk.Radiobutton(self.body, text="Download anyloop from the main repo",
                         variable=self.source, value="download").pack(anchor="w")
@@ -227,12 +256,8 @@ class Wizard(tk.Tk):
     def check_anyloop(self):
         if self.source.get() == "use":
             folder = Path(self.folder.get().strip()).expanduser()
-            problem = ("Choose the anyloop source folder." if not self.folder.get().strip() else
-                       "This anyloop already has the FSM devices built in, so it does not "
-                       "need the plugin. Choose another one, or download the main one."
-                       if is_fork(folder) else
-                       "This is not an anyloop source folder, or it is too old for the plugin."
-                       if not usable(folder) else "")
+            problem = (problem_with(folder) if self.folder.get().strip()
+                       else "Choose the anyloop source folder.")
             if problem:
                 messagebox.showwarning("FSM Plugin Setup", problem, parent=self)
                 return
@@ -312,11 +337,72 @@ class Wizard(tk.Tk):
         source = self.folder.get() if self.source.get() == "use" else "download"
         self.work(3, "Installing the FSM plugin",
                   ["--install", source, self.choice["card"], self.choice["dac"]],
-                  self.finish, self.hardware)
+                  self.calibration, self.hardware)
+
+    def calibration(self):
+        self.stop = None
+        self.page(4, "Calibrate steering", "Steering stays off until it is calibrated on this "
+                  "bench. This measures how far the mirror moves per volt, and the delay of "
+                  "the loop.", self.finish)
+        missing = [name for name, value in (("PCIe card", self.choice["card"]),
+                                            ("camera", read_json("camera.json"))) if not value]
+        now = tk.BooleanVar(self, False)
+        ttk.Radiobutton(self.body, text="Later", variable=now, value=False,
+                        command=lambda: update()).pack(anchor="w")
+        ttk.Radiobutton(self.body, text="Calibrate now (this moves the mirror)", variable=now,
+                        value=True, command=lambda: update(),
+                        state="disabled" if missing else "normal").pack(anchor="w", pady=(4, 6))
+        form = ttk.Frame(self.body, padding=(24, 0, 0, 0))
+        form.pack(fill="x")
+        row = ttk.Frame(form)
+        row.pack(fill="x", pady=(0, 8))
+        ttk.Label(row, text="Beam").pack(side="left", padx=(0, 14))
+        beam = ttk.Combobox(row, state="readonly", values=list(BEAMS))
+        beam.bind("<<ComboboxSelected>>", lambda _: update())
+        beam.pack(side="left", fill="x", expand=True)
+        checks = []
+        for text in ("I have checked the DAC voltages.",
+                     "The beam is on and reaches the camera.",
+                     "It is safe for the mirror to move, up to 1 V each way."):
+            checks.append(tk.BooleanVar(self, False))
+            ttk.Checkbutton(form, text=text, variable=checks[-1],
+                            command=lambda: update()).pack(anchor="w", pady=2)
+        if missing:
+            note = f"To calibrate now, setup needs a {' and a '.join(missing)}."
+        else:
+            note = ("Takes about 10 minutes. You can stop it at any time, and it "
+                    "always parks the mirror at 0 V at the end.")
+        self.text(note, "Muted.TLabel", (10, 0))
+        widgets = [box for box in form.winfo_children() if isinstance(box, ttk.Checkbutton)]
+
+        def start():
+            self.calibrate(BEAMS[beam.get()])
+
+        def update():
+            beam.configure(state="readonly" if now.get() else "disabled")
+            for box in widgets:
+                box.configure(state="normal" if now.get() else "disabled")
+            ready = not now.get() or (beam.get() and all(check.get() for check in checks))
+            self.next.configure(text="Start" if now.get() else "Next >",
+                                command=start if now.get() else self.finish,
+                                state="normal" if ready else "disabled")
+        self.calibration_form = (now, beam, checks, update)
+        update()
+
+    def calibrate(self, beam):
+        self.stop = Path(self.temp.name) / "stop"
+        self.stop.unlink(missing_ok=True)
+
+        def done():
+            self.stop = None
+            self.calibrated = True
+            self.finish()
+        self.work(4, "Calibrating", ["--calibrate", beam, str(self.stop)],
+                  done, self.calibration)
 
     def finish(self):
         self.finished = True
-        self.page(4, "Setup is complete", "The FSM plugin was installed and passed its tests.",
+        self.page(5, "Setup is complete", "The FSM plugin was installed and passed its tests.",
                   self.destroy, next_text="Finish")
         self.back.configure(state="disabled")
         dac = next(label for label, value in DACS.items() if value == self.choice["dac"])
@@ -327,13 +413,22 @@ class Wizard(tk.Tk):
         for line in self.log.read_text(errors="replace").splitlines():
             if line.startswith("WARNING: the DAC"):    # not the build tools' own
                 self.text(line, "Error.TLabel", (8, 0))
-        self.text("Before you steer", "Bold.TLabel", (16, 4))
-        self.text("1.  Check the DAC voltages.\n2.  Calibrate, especially if the "
-                  "camera or DAC has changed.\n3.  Give fsp a measured number for \"delay\"; this camera "
-                  "plugin does not support \"auto\".")
+        self.text(f"Calibration:  {'done' if self.calibrated else 'not done yet, so steering is off'}",
+                  pady=(0, 3))
+        self.text("Before you steer", "Bold.TLabel", (14, 4))
+        if self.calibrated:
+            self.text("The report is in " + str(ROOT) + ". Check it before you steer, and "
+                      "calibrate again if the beam, camera or DAC changes.")
+        else:
+            self.text(f"1.  Check the DAC voltages.\n2.  Calibrate:  bash {ROOT}/calibrate.sh")
 
     def failed(self, step, reason, retry):
-        self.page(step, "Setup could not finish", "", retry, next_text="Try again")
+        calibrating = step == 4
+        self.page(step, "Calibration did not finish" if calibrating else "Setup could not finish",
+                  "", retry, None if calibrating else self.anyloop, next_text="Try again")
+        if calibrating:
+            self.text("Anyloop is installed. Only the calibration is missing, and you can "
+                      "also do it later.", pady=(12, 0))
         self.text(reason, "Error.TLabel", (12, 12))
         self.text("The full details are in this log:", pady=(0, 2))
         self.text(str(self.log), "Muted.TLabel")
@@ -357,7 +452,7 @@ class Wizard(tk.Tk):
     def work(self, step, title, arguments, done, retry):
         self.busy = True
         self.page(step, title, "Please wait. This can take a few minutes.")
-        status = self.text("Starting...", pady=(6, 6))
+        status = self.status = self.text("Starting...", pady=(6, 6))
         bar = ttk.Progressbar(self.body, maximum=100)
         bar.pack(fill="x")
         shown = tk.BooleanVar(self, False)
@@ -382,7 +477,7 @@ class Wizard(tk.Tk):
                 env={**os.environ, "ANYLOOP_WIZARD": "1", "SUDO_ASKPASS": self.askpass()})
         reader = open(self.log, encoding="utf-8", errors="replace", newline="")
         reader.seek(start)
-        state = {"rest": "", "base": 0, "reason": ""}
+        state = {"rest": "", "base": 0, "reason": "", "last": "", "alert": ""}
 
         def follow():
             code = process.poll()    # before reading, so the last lines are not missed
@@ -394,11 +489,16 @@ class Wizard(tk.Tk):
                 if match := re.match(r"@@ (\d+) (.*)", line):
                     state["base"] = int(match[1])
                     bar["value"] = state["base"]
-                    status.configure(text=match[2])
+                    if not (self.stop and self.stop.exists()):
+                        status.configure(text=match[2])
                 elif match := re.match(r"\[(\d+)/(\d+)\] ", line):    # compiling
                     bar["value"] = state["base"] + 12 * int(match[1]) / int(match[2])
                 elif line.startswith("Setup stopped: "):
                     state["reason"] = line[len("Setup stopped: "):]
+                elif line.startswith("WARNING: the mirror"):
+                    state["alert"] = line + "\n\n"
+                if line.strip():
+                    state["last"] = line.strip()
             shown_lines = [line for line in lines if line and not line.startswith("@@ ")]
             if shown_lines:
                 details.configure(state="normal")
@@ -410,10 +510,14 @@ class Wizard(tk.Tk):
                 return
             reader.close()
             self.busy = False
+            # calibrate.sh gives its reason on the last line
+            reason = state["reason"] or (state["last"] if self.stop else "")
+            self.stop = None
             if code == 0:
                 done()
             else:
-                self.failed(step, state["reason"] or f"Setup stopped (code {code}).", retry)
+                self.failed(step, state["alert"] + (reason or f"Setup stopped (code {code})."),
+                            retry)
         follow()
 
     def askpass(self):

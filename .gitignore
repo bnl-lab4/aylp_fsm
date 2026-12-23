@@ -8,12 +8,19 @@ __pycache__/
 # KiCad local history contains its own repository; keep it local.
 **/.history/
 
-# this bench's hardware -- written by choose_dac.sh and choose_pcie.sh
+# this bench's hardware -- written by the choose_*.sh scripts
 /dac.json
 /dac.json.bak
 /pcie.json
+/camera.json
 
 # made by setup/setup_aylp_fsm.sh
 /build-*
 /install
 /run-anyloop.sh
+
+# written by calibrate.sh and steering runs
+/data
+/fsm_*.pdf
+/fsm_*.dat
+*.aylp

@@ -21,8 +21,10 @@ and can be used on their own:
 Per-device documentation is in [doc/devices](doc/devices); start with
 [fsm.md](doc/devices/fsm.md).
 
-The docs and code comments mention some configs and tools under `contrib/` that
-are not in this repo. They are in the bench's
+The calibration suite, the main steering profiles and the `asi_source` camera
+driver are here under `contrib/`, at the same paths as in the fork. The docs and
+code comments also mention other configs and tools there that are not in this
+repo. They are in the bench's
 [anyloop repo](https://github.com/leites-lev/anyloop), at the same paths.
 
 
@@ -110,7 +112,40 @@ and which PCIe card drives it (writes `pcie.json`):
 bash choose_pcie.sh             # lists the connected cards
 ```
 
-`setup/setup_aylp_fsm.sh` asks for both in the setup wizard.
+and which camera (writes `camera.json`):
+
+```sh
+bash choose_camera.sh           # lists the connected ZWO cameras
+```
+
+`setup/setup_aylp_fsm.sh` asks for the first two in the setup wizard, and picks
+the camera itself when exactly one is connected.
+
+
+Calibrating
+-----------
+
+Steering stays off until it is calibrated on your bench: `fsp` refuses to start
+while a profile says `"uncalibrated"`. **Calibrating moves the mirror**, by up to
+1 V each way. The setup wizard offers it at the end, or run it yourself:
+
+```sh
+bash calibrate.sh
+```
+
+It asks which beam you use, checks that the beam is usable, measures the gain (K)
+and the loop delay of each axis, and saves them to the steering profiles only if
+every test passes. It always parks the mirror at 0 V at the end, even if you stop
+it with Ctrl-C. Calibrate again if the beam, camera or DAC changes.
+
+`fsp` can also estimate the delay itself (`"auto"`), but that has not been
+validated on the bench and is off in every profile.
+
+Then start a profile, for example 1000 Hz at 20%:
+
+```sh
+sudo chrt -f 80 taskset -c 2 python3 contrib/steering/tools/run_steering.py 1000hz_20pct
+```
 
 
 Using it
@@ -223,9 +258,10 @@ Two things here fix it, and you want at least one:
 
 **`fsp`'s `"delay": "auto"` needs a source that publishes loop timing.** The
 channel is `libaylp/timing.h`, exported from this plug-in so a camera plug-in
-can link against it and publish. A camera that does not — including
-[aylp_asi](https://github.com/bnl-lab4/aylp_asi) — leaves nothing to read, and
-`delay` has to be given a number.
+can link against it and publish. `asi_source` here does; a camera that does not,
+including [aylp_asi](https://github.com/bnl-lab4/aylp_asi), leaves nothing to
+read, and `delay` has to be given a number. `calibrate.sh` measures one, and the
+profiles here use that instead of `"auto"`.
 
 **Hardware devices still need what they always needed.** `parport_dac` maps a
 PCIe BAR and unbinds `parport_pc`, so it wants root; `kdc101`/`tic_t834` want
@@ -264,6 +300,8 @@ config:
 
 **Not tested. Do not assume these work:**
 
+0. **The calibration suite** has been run through the plug-in only on a simulated
+   camera, DAC and mirror, where it recovered the gain and delay it was given.
 1. **No hardware device has ever been run through the plug-in.**
    `parport_dac` wants root, the PCIe card and a mirror that will physically
    move; the camera path is proven to load and bind but has never grabbed a

@@ -844,6 +844,19 @@ static inline double fsp_biquad(double x, const double b[3],
 	return y;
 }
 
+// "uncalibrated" is what a profile ships with where a measured number belongs.
+// Any default here would close the loop on a delay that is not this bench's.
+static bool fsp_uncalibrated(const char *key, struct json_object *val)
+{
+	if (!json_object_is_type(val, json_type_string)
+	|| strcmp(json_object_get_string(val), "uncalibrated")) return false;
+	log_error("fsp: \"%s\" has not been calibrated on this bench, so "
+		"steering will not start. Run the calibration first: "
+		"bash calibrate.sh", key);
+	return true;
+}
+
+
 // parse the per-axis mode/plant params out of a nested JSON object
 static int fsp_parse_axis(struct aylp_fsp_axis *ax, struct json_object *obj)
 {
@@ -858,6 +871,7 @@ static int fsp_parse_axis(struct aylp_fsp_axis *ax, struct json_object *obj)
 	ax->delay_frac = -1.0;
 	ax->plant_b[0] = ax->plant_a[0] = 1.0;
 	json_object_object_foreach(obj, key, val) {
+		if (key[0] != '_' && fsp_uncalibrated(key, val)) return -1;
 		if (key[0] == '_') {
 		} else if (!strcmp(key, "K") || !strcmp(key, "plant_gain")) {
 			ax->K = json_object_get_double(val);
@@ -1073,6 +1087,7 @@ int fsp_init(struct aylp_device *self)
 	}
 	struct json_object *axy = NULL, *axx = NULL;
 	json_object_object_foreach(self->params, key, val) {
+		if (key[0] != '_' && fsp_uncalibrated(key, val)) return -1;
 		if (key[0] == '_') {
 		} else if (!strcmp(key, "type")) {
 			const char *s = json_object_get_string(val);

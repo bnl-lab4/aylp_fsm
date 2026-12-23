@@ -123,6 +123,35 @@ foreach device : plugin_devices
 endforeach
 
 # ---------------------------------------------------------------------------
+# The bench's ZWO camera source, and the beam check that calibrate.sh uses. The
+# source is linked to the plug-in so that both use one copy of the timing
+# channel (libaylp/timing.h). setup/setup_aylp_fsm.sh passes the folder with
+# ZWO's library and puts a copy of that library next to the installed plug-in.
+asi_lib = c.find_library('ASICamera2', required: false,
+	dirs: get_option('asi_sdk_dir') == '' ? [] : [get_option('asi_sdk_dir')])
+if asi_lib.found()
+	shared_library('asi_source', 'contrib/camera_pcie_hardware/asi_source.c',
+		name_prefix: '',
+		install: true,
+		install_dir: get_option('libdir') / 'anyloop',
+		dependencies: deps + [asi_lib],
+		link_with: aylp_fsm,
+		include_directories: [incdir, include_directories('contrib')],
+		install_rpath: '$ORIGIN',
+		override_options: 'b_lundef=false'
+	)
+else
+	message('ZWO ASI SDK not found; asi_source will not be built')
+endif
+
+executable('com_survey',
+	['contrib/diagnostics/com_survey.c', 'devices/fit_com.c',
+		'libaylp/logging.c', 'libaylp/xalloc.c'],
+	install: false,
+	dependencies: deps,
+	include_directories: [incdir, include_directories('devices')])
+
+# ---------------------------------------------------------------------------
 # Unit tests. These link the device sources directly rather than going through
 # the plug-in, so they need no anyloop, no camera and no config file --
 # `meson test -C build` is safe to run on any machine.
