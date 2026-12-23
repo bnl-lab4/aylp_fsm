@@ -382,6 +382,44 @@ What is different from the EVM:
 
 `contrib/conf_dual_dac81401_example.json` is a complete example.
 
+Hardware file: choosing the board once per bench
+------------------------------------------------
+
+Which board is plugged in is a fact about the bench, so it doesn't have to be in
+every config. If `/etc/anyloop/parport_dac.json` exists, it supplies any
+hardware setting the pipeline config leaves out:
+
+```json
+{
+	"board": "dual_dac81401",
+	"reference": "external",
+	"lane_bits": [2, 3],
+	"crc": true
+}
+```
+
+```sh
+sudo install -D -m 644 contrib/hardware/parport_dac.json /etc/anyloop/parport_dac.json
+```
+
+  - **No file** means the DAC81404 EVM, as before. To go back to it, delete the
+    file.
+  - It takes the Board, Transport and Link params below, plus `crc` and
+    `verify`. The Outputs params (`channel`, `scale`, `range`, ...) and
+    `reset_at_init` stay in the pipeline config.
+  - The **pipeline config wins** where both set something. If it names a
+    different `board`, the file's board-specific settings are ignored.
+  - A malformed file or an unknown key **stops init**, so that a typo can't
+    quietly select the wrong board.
+  - The board, the reference and whether the file was used are logged at every
+    start.
+  - The standalone tools `dac_square` and `parport_pins` don't read it; they
+    only know the EVM's wiring.
+
+**Driving the wrong board** moves nothing: each board's SDIN pin is low whenever
+the other's frame clocks it, so the DAC sees only NOPs and holds its outputs.
+There is no error either, unless `verify` is on.
+
 Parameters
 ----------
 

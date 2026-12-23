@@ -19,6 +19,9 @@ static int fake_open(const char *path, int flags, ...);
 static int fake_close(int fd);
 static int fake_ioctl(int fd, unsigned long request, ...);
 
+// not the bench's real one, which would change what is being tested
+#define PARPORT_DAC_HW_FILE "parport_dac_dual_test_hw.json"
+
 // the driver itself, with its system calls redirected
 #define open fake_open
 #define close fake_close
@@ -260,9 +263,85 @@ static void test_parallel_update(const char *json, bool crc)
 	stop();
 }
 
+static void hw_file(const char *json)
+{
+	FILE *f = fopen(PARPORT_DAC_HW_FILE, "w");
+	assert(f);
+	assert(fputs(json, f) >= 0);
+	assert(!fclose(f));
+}
+
+// what the bench's run configs look like: nothing about the board
+#define RUN "\"backend\":\"ppdev\",\"channel\":[0,1],\"index\":[0,1]," \
+	"\"range\":\"+-5\""
+
+static void test_hw_file(void)
+{
+	struct aylp_parport_dac_data *d;
+
+	// the file turns an untouched run config into a dual-board one
+	hw_file("{\"_note\":\"x\",\"board\":\"dual_dac81401\","
+		"\"reference\":\"internal\",\"lane_bits\":[5,6],"
+		"\"crc\":true,\"delay_ns\":7}");
+	board_reset();
+	chips[0].lane = 5;
+	chips[1].lane = 6;
+	assert(!start("{" RUN "}"));
+	d = dev.device_data;
+	assert(is_dual(d) && d->crc && d->fault_check && d->delay_ns == 7);
+	assert(chips[0].reg[DAC_REG_GENCONFIG] == 0x0000);
+	step(1, 2);
+	NEAR(chip_volts(&chips[0]), 1.0);
+	NEAR(chip_volts(&chips[1]), 2.0);
+	stop();
+
+	// the run config wins, one param at a time
+	board_reset();
+	assert(!start("{" RUN ",\"lane_bits\":[2,3],\"delay_ns\":0,"
+		"\"reference\":\"external\"}"));
+	d = dev.device_data;
+	assert(is_dual(d) && d->crc && d->delay_ns == 0);
+	assert(chips[1].reg[DAC_REG_GENCONFIG] == 0x4000);
+	step(1, 2);
+	NEAR(chip_volts(&chips[1]), 2.0);
+	stop();
+
+	// naming the other board drops the file's board settings, not the rest
+	board_reset();
+	assert(!start("{" RUN ",\"board\":\"dac81404\"}"));
+	d = dev.device_data;
+	assert(!is_dual(d) && !d->crc && !d->ref_external && !d->sdo_invert);
+	assert(d->sdin_bit == 1 && d->sync_bit == 2 && d->delay_ns == 7);
+	parport_dac_fini(&dev);
+	json_object_put(dev.params);
+
+	// a file that can't be right stops init instead of being skipped
+	hw_file("{\"borad\":\"dual_dac81401\"}");
+	rejects("{" RUN "}");
+	hw_file("{\"scale\":[1,1]}");
+	rejects("{" RUN "}");
+	hw_file("{\"board\":\"dual\"}");
+	rejects("{" RUN "}");
+	hw_file("[1]");
+	rejects("{" RUN "}");
+	hw_file("{\"board\":");
+	rejects("{" RUN "}");
+
+	// no file: the old board, as before
+	assert(!remove(PARPORT_DAC_HW_FILE));
+	board_reset();
+	assert(!start("{" RUN "}"));
+	d = dev.device_data;
+	assert(!is_dual(d) && !d->hw_file);
+	parport_dac_fini(&dev);
+	json_object_put(dev.params);
+}
+
 int main(void)
 {
 	log_init(LOG_FATAL);
+	remove(PARPORT_DAC_HW_FILE);
+	test_hw_file();
 
 	test_parallel_update("{" DUAL "}", false);
 	test_parallel_update("{" DUAL ",\"crc\":true}", true);

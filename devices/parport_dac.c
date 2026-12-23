@@ -151,6 +151,14 @@
 // NOT YET RUN ON HARDWARE (written 2026-12-23): parport_dac_dual_test.c checks
 // it against a simulated pair of DACs only.
 //
+// HARDWARE FILE: which board is plugged in is a fact about the bench, not about
+// a run, so it doesn't have to be in every config. If
+// /etc/anyloop/parport_dac.json exists, it is one JSON object holding any of
+// the params below except the "outputs" ones, and it supplies whatever the
+// pipeline config leaves out. The pipeline config wins where both set a param;
+// if it names a different `board`, the file's board-specific settings are
+// dropped altogether. A file that is there but can't be used stops init.
+//
 // Params (board):
 //   board     -- "dac81404" (default) or "dual_dac81401"
 //   reference -- "internal" or "external": whether the DAC's own 2.5 V
@@ -445,6 +453,10 @@
 // SLASEH2A tDACWAIT (tables 7-6, 7-7) and 8.3.3.1: "In both update modes, a
 // minimum wait time of 2.4 us is required between DAC output updates."
 #define DAC_UPDATE_WAIT_NS 2400
+// Bench-wide hardware settings, see HARDWARE FILE above
+#ifndef PARPORT_DAC_HW_FILE
+#define PARPORT_DAC_HW_FILE "/etc/anyloop/parport_dac.json"
+#endif
 // seconds between throughput reports
 #define PARPORT_DAC_DIAG_PERIOD 5.0
 
@@ -1650,6 +1662,239 @@ static void dac_configure(struct aylp_parport_dac_data *data)
 	dac_write_checked(data, 0, DAC_REG_DACPWDWN, pwdwn, "DACPWDWN");
 }
 
+/** Params that can't be stored as they are read: per-output values, whose
+* count isn't known yet, and settings whose default depends on the board
+* (-1 = not given). */
+struct param_vals {
+	struct json_object *ch_val, *idx_val, *scale_val, *offset_val;
+	struct json_object *delay_val, *range_val, *range_max_val;
+	struct json_object *lanes_val;
+	int ref_external, sdo_invert, fault_check;
+};
+
+/** Apply one JSON object of params. Called for the hardware file and then for
+* the pipeline config, so the latter wins. */
+static int apply_params(struct aylp_parport_dac_data *data,
+	struct json_object *params, struct param_vals *v)
+{
+	json_object_object_foreach(params, key, val) {
+		if (key[0] == '_') {
+		} else if (!strcmp(key, "backend")) {
+			const char *s = json_object_get_string(val);
+			if (!strcmp(s, "mmio")) {
+				data->backend = AYLP_PARPORT_MMIO;
+			} else if (!strcmp(s, "ppdev")) {
+				data->backend = AYLP_PARPORT_PPDEV;
+			} else {
+				log_error("parport_dac: backend must "
+					"be \"mmio\" or \"ppdev\"");
+				return -1;
+			}
+		} else if (!strcmp(key, "link")) {
+			const char *s = json_object_get_string(val);
+			if (!strcmp(s, "spi")) {
+				data->link = AYLP_PARPORT_LINK_SPI;
+			} else if (!strcmp(s, "pico")) {
+				data->link = AYLP_PARPORT_LINK_PICO;
+			} else {
+				log_error("parport_dac: link must be "
+					"\"spi\" or \"pico\"");
+				return -1;
+			}
+		} else if (!strcmp(key, "board")) {
+			const char *s = json_object_get_string(val);
+			if (s && !strcmp(s, "dac81404")) {
+				data->board =
+					AYLP_PARPORT_BOARD_DAC81404;
+			} else if (s && !strcmp(s, "dual_dac81401")) {
+				data->board =
+				AYLP_PARPORT_BOARD_DUAL_DAC81401;
+			} else {
+				log_error("parport_dac: board must be "
+					"\"dac81404\" (four channels) "
+					"or \"dual_dac81401\" (two, "
+					"written in parallel)");
+				return -1;
+			}
+		} else if (!strcmp(key, "reference")) {
+			const char *s = json_object_get_string(val);
+			if (s && !strcmp(s, "internal")) {
+				v->ref_external = 0;
+			} else if (s && !strcmp(s, "external")) {
+				v->ref_external = 1;
+			} else {
+				log_error("parport_dac: reference must "
+					"be \"internal\" or "
+					"\"external\"");
+				return -1;
+			}
+		} else if (!strcmp(key, "lane_bits")) {
+			v->lanes_val = val;
+		} else if (!strcmp(key, "sdo_invert")) {
+			v->sdo_invert = json_object_get_boolean(val);
+		} else if (!strcmp(key, "fault_check")) {
+			v->fault_check = json_object_get_boolean(val);
+		} else if (!strcmp(key, "fault_status_bit")) {
+			data->fault_status_bit =
+				(int)json_object_get_int64(val);
+		} else if (!strcmp(key, "pci")) {
+			xfree(data->pci);
+			data->pci = xstrdup(json_object_get_string(val));
+		} else if (!strcmp(key, "port")) {
+			xfree(data->port);
+			data->port = xstrdup(json_object_get_string(val));
+		} else if (!strcmp(key, "bar")) {
+			data->bar = (int)json_object_get_int64(val);
+		} else if (!strcmp(key, "data_offset")) {
+			data->data_offset =
+				(int)json_object_get_int64(val);
+		} else if (!strcmp(key, "status_offset")) {
+			data->status_offset =
+				(int)json_object_get_int64(val);
+		} else if (!strcmp(key, "ctrl_offset")) {
+			data->ctrl_offset =
+				(int)json_object_get_int64(val);
+		} else if (!strcmp(key, "ecr_bar")) {
+			data->ecr_bar = (int)json_object_get_int64(val);
+		} else if (!strcmp(key, "ecr_offset")) {
+			data->ecr_offset = (int)json_object_get_int64(val);
+		} else if (!strcmp(key, "ecr_value")) {
+			data->ecr_value = (int)json_object_get_int64(val);
+		} else if (!strcmp(key, "unbind")) {
+			data->unbind = json_object_get_boolean(val);
+		} else if (!strcmp(key, "probe")) {
+			data->probe = json_object_get_boolean(val);
+		} else if (!strcmp(key, "sclk_bit")) {
+			data->sclk_bit = (int)json_object_get_int64(val);
+		} else if (!strcmp(key, "sdin_bit")) {
+			data->sdin_bit = (int)json_object_get_int64(val);
+		} else if (!strcmp(key, "sync_bit")) {
+			data->sync_bit = (int)json_object_get_int64(val);
+		} else if (!strcmp(key, "verify")) {
+			data->verify = json_object_get_boolean(val);
+		} else if (!strcmp(key, "ack_status_bit")) {
+			data->ack_status_bit =
+				(int)json_object_get_int64(val);
+		} else if (!strcmp(key, "crc")) {
+			data->crc = json_object_get_boolean(val);
+		} else if (!strcmp(key, "clk_ctrl_bit")) {
+			data->clk_ctrl_bit = (int)json_object_get_int64(val);
+		} else if (!strcmp(key, "chan_ctrl_shift")) {
+			data->chan_ctrl_shift =
+				(int)json_object_get_int64(val);
+		} else if (!strcmp(key, "delay_ns")) {
+			data->delay_ns = (long)json_object_get_int64(val);
+		} else if (!strcmp(key, "flush_config")) {
+			data->flush_config = json_object_get_boolean(val);
+		} else if (!strcmp(key, "channel")) {
+			v->ch_val = val;
+		} else if (!strcmp(key, "index")) {
+			v->idx_val = val;
+		} else if (!strcmp(key, "scale")) {
+			v->scale_val = val;
+		} else if (!strcmp(key, "offset")) {
+			v->offset_val = val;
+		} else if (!strcmp(key, "range")) {
+			v->range_val = val;
+		} else if (!strcmp(key, "range_max")) {
+			v->range_max_val = val;
+		} else if (!strcmp(key, "shrink_frac")) {
+			data->shrink_frac =
+				json_object_get_double(val);
+		} else if (!strcmp(key, "shrink_dwell")) {
+			data->shrink_dwell =
+				(long)json_object_get_int64(val);
+		} else if (!strcmp(key, "start_delay")) {
+			v->delay_val = val;
+		} else if (!strcmp(key, "skip_unchanged")) {
+			data->skip_unchanged =
+				json_object_get_boolean(val);
+		} else if (!strcmp(key, "sync_update")) {
+			data->sync_update =
+				json_object_get_boolean(val);
+		} else if (!strcmp(key, "reset_at_init")) {
+			data->reset_at_init =
+				json_object_get_boolean(val);
+		} else {
+			log_warn("parport_dac: unknown param \"%s\"",
+				key);
+		}
+	}
+	return 0;
+}
+
+static bool key_in(const char *key, const char *const *list)
+{
+	for (; *list; list++)
+		if (!strcmp(key, *list)) return true;
+	return false;
+}
+
+/** Read PARPORT_DAC_HW_FILE, if there is one, and apply it. `params` is the
+* pipeline config's, which gets applied afterwards. A file with a mistake in it
+* is an error, not a warning: falling back to the default board would drive a
+* bus nothing is listening to, without any sign of it. */
+static int load_hw_file(struct aylp_parport_dac_data *data,
+	struct json_object *params, struct param_vals *v)
+{
+	// settings that only make sense for the board they were written for
+	static const char *const board_keys[] = {
+		"board", "reference", "lane_bits", "sclk_bit", "sdin_bit",
+		"sync_bit", "sdo_invert", "fault_check", "fault_status_bit",
+		"crc", NULL
+	};
+	static const char *const other_keys[] = {
+		"backend", "link", "pci", "port", "bar", "data_offset",
+		"status_offset", "ctrl_offset", "ecr_bar", "ecr_offset",
+		"ecr_value", "unbind", "probe", "verify", "ack_status_bit",
+		"clk_ctrl_bit", "chan_ctrl_shift", "delay_ns", "flush_config",
+		NULL
+	};
+	if (access(PARPORT_DAC_HW_FILE, F_OK) && errno == ENOENT) {
+		log_info("parport_dac: no %s; hardware settings come from the "
+			"config alone", PARPORT_DAC_HW_FILE);
+		return 0;
+	}
+	struct json_object *file = json_object_from_file(PARPORT_DAC_HW_FILE);
+	data->hw_file = file;	// lane_bits is read from it later
+	if (!file || !json_object_is_type(file, json_type_object)) {
+		log_error("parport_dac: %s is unreadable or not a JSON object",
+			PARPORT_DAC_HW_FILE);
+		return -1;
+	}
+	{
+		json_object_object_foreach(file, key, val) {
+			UNUSED(val);
+			if (key[0] == '_' || key_in(key, board_keys)
+			|| key_in(key, other_keys))
+				continue;
+			log_error("parport_dac: \"%s\" in %s is not a hardware "
+				"setting; per-run params belong in the "
+				"pipeline config", key, PARPORT_DAC_HW_FILE);
+			return -1;
+		}
+	}
+
+	struct json_object *run_board = NULL, *file_board = NULL;
+	json_object_object_get_ex(file, "board", &file_board);
+	if (params) json_object_object_get_ex(params, "board", &run_board);
+	const char *fb = file_board ? json_object_get_string(file_board)
+		: "dac81404";
+	const char *rb = run_board ? json_object_get_string(run_board) : fb;
+	if (fb && rb && strcmp(fb, rb)) {
+		log_warn("parport_dac: the config asks for board \"%s\" but %s "
+			"says \"%s\"; using the config's, and ignoring the "
+			"file's board-specific settings", rb,
+			PARPORT_DAC_HW_FILE, fb);
+		for (const char *const *k = board_keys; *k; k++)
+			json_object_object_del(file, *k);
+	} else {
+		log_info("parport_dac: hardware settings from %s",
+			PARPORT_DAC_HW_FILE);
+	}
+	return apply_params(data, file, v);
+}
+
 int parport_dac_init(struct aylp_device *self)
 {
 	self->proc = &parport_dac_proc;
@@ -1691,159 +1936,11 @@ int parport_dac_init(struct aylp_device *self)
 	data->crc_active = false;
 	data->flush_config = false;
 
-	struct json_object *ch_val = NULL, *idx_val = NULL;
-	struct json_object *scale_val = NULL, *offset_val = NULL;
-	struct json_object *delay_val = NULL, *range_val = NULL;
-	struct json_object *range_max_val = NULL;
-	struct json_object *lanes_val = NULL;
-	// tri-state, because the defaults depend on the board: -1 = not given
-	int ref_external = -1, sdo_invert = -1, fault_check = -1;
-
-	if (self->params) {
-		json_object_object_foreach(self->params, key, val) {
-			if (key[0] == '_') {
-			} else if (!strcmp(key, "backend")) {
-				const char *s = json_object_get_string(val);
-				if (!strcmp(s, "mmio")) {
-					data->backend = AYLP_PARPORT_MMIO;
-				} else if (!strcmp(s, "ppdev")) {
-					data->backend = AYLP_PARPORT_PPDEV;
-				} else {
-					log_error("parport_dac: backend must "
-						"be \"mmio\" or \"ppdev\"");
-					return -1;
-				}
-			} else if (!strcmp(key, "link")) {
-				const char *s = json_object_get_string(val);
-				if (!strcmp(s, "spi")) {
-					data->link = AYLP_PARPORT_LINK_SPI;
-				} else if (!strcmp(s, "pico")) {
-					data->link = AYLP_PARPORT_LINK_PICO;
-				} else {
-					log_error("parport_dac: link must be "
-						"\"spi\" or \"pico\"");
-					return -1;
-				}
-			} else if (!strcmp(key, "board")) {
-				const char *s = json_object_get_string(val);
-				if (s && !strcmp(s, "dac81404")) {
-					data->board =
-						AYLP_PARPORT_BOARD_DAC81404;
-				} else if (s && !strcmp(s, "dual_dac81401")) {
-					data->board =
-					AYLP_PARPORT_BOARD_DUAL_DAC81401;
-				} else {
-					log_error("parport_dac: board must be "
-						"\"dac81404\" (four channels) "
-						"or \"dual_dac81401\" (two, "
-						"written in parallel)");
-					return -1;
-				}
-			} else if (!strcmp(key, "reference")) {
-				const char *s = json_object_get_string(val);
-				if (s && !strcmp(s, "internal")) {
-					ref_external = 0;
-				} else if (s && !strcmp(s, "external")) {
-					ref_external = 1;
-				} else {
-					log_error("parport_dac: reference must "
-						"be \"internal\" or "
-						"\"external\"");
-					return -1;
-				}
-			} else if (!strcmp(key, "lane_bits")) {
-				lanes_val = val;
-			} else if (!strcmp(key, "sdo_invert")) {
-				sdo_invert = json_object_get_boolean(val);
-			} else if (!strcmp(key, "fault_check")) {
-				fault_check = json_object_get_boolean(val);
-			} else if (!strcmp(key, "fault_status_bit")) {
-				data->fault_status_bit =
-					(int)json_object_get_int64(val);
-			} else if (!strcmp(key, "pci")) {
-				xfree(data->pci);
-				data->pci = xstrdup(json_object_get_string(val));
-			} else if (!strcmp(key, "port")) {
-				xfree(data->port);
-				data->port = xstrdup(json_object_get_string(val));
-			} else if (!strcmp(key, "bar")) {
-				data->bar = (int)json_object_get_int64(val);
-			} else if (!strcmp(key, "data_offset")) {
-				data->data_offset =
-					(int)json_object_get_int64(val);
-			} else if (!strcmp(key, "status_offset")) {
-				data->status_offset =
-					(int)json_object_get_int64(val);
-			} else if (!strcmp(key, "ctrl_offset")) {
-				data->ctrl_offset =
-					(int)json_object_get_int64(val);
-			} else if (!strcmp(key, "ecr_bar")) {
-				data->ecr_bar = (int)json_object_get_int64(val);
-			} else if (!strcmp(key, "ecr_offset")) {
-				data->ecr_offset = (int)json_object_get_int64(val);
-			} else if (!strcmp(key, "ecr_value")) {
-				data->ecr_value = (int)json_object_get_int64(val);
-			} else if (!strcmp(key, "unbind")) {
-				data->unbind = json_object_get_boolean(val);
-			} else if (!strcmp(key, "probe")) {
-				data->probe = json_object_get_boolean(val);
-			} else if (!strcmp(key, "sclk_bit")) {
-				data->sclk_bit = (int)json_object_get_int64(val);
-			} else if (!strcmp(key, "sdin_bit")) {
-				data->sdin_bit = (int)json_object_get_int64(val);
-			} else if (!strcmp(key, "sync_bit")) {
-				data->sync_bit = (int)json_object_get_int64(val);
-			} else if (!strcmp(key, "verify")) {
-				data->verify = json_object_get_boolean(val);
-			} else if (!strcmp(key, "ack_status_bit")) {
-				data->ack_status_bit =
-					(int)json_object_get_int64(val);
-			} else if (!strcmp(key, "crc")) {
-				data->crc = json_object_get_boolean(val);
-			} else if (!strcmp(key, "clk_ctrl_bit")) {
-				data->clk_ctrl_bit = (int)json_object_get_int64(val);
-			} else if (!strcmp(key, "chan_ctrl_shift")) {
-				data->chan_ctrl_shift =
-					(int)json_object_get_int64(val);
-			} else if (!strcmp(key, "delay_ns")) {
-				data->delay_ns = (long)json_object_get_int64(val);
-			} else if (!strcmp(key, "flush_config")) {
-				data->flush_config = json_object_get_boolean(val);
-			} else if (!strcmp(key, "channel")) {
-				ch_val = val;
-			} else if (!strcmp(key, "index")) {
-				idx_val = val;
-			} else if (!strcmp(key, "scale")) {
-				scale_val = val;
-			} else if (!strcmp(key, "offset")) {
-				offset_val = val;
-			} else if (!strcmp(key, "range")) {
-				range_val = val;
-			} else if (!strcmp(key, "range_max")) {
-				range_max_val = val;
-			} else if (!strcmp(key, "shrink_frac")) {
-				data->shrink_frac =
-					json_object_get_double(val);
-			} else if (!strcmp(key, "shrink_dwell")) {
-				data->shrink_dwell =
-					(long)json_object_get_int64(val);
-			} else if (!strcmp(key, "start_delay")) {
-				delay_val = val;
-			} else if (!strcmp(key, "skip_unchanged")) {
-				data->skip_unchanged =
-					json_object_get_boolean(val);
-			} else if (!strcmp(key, "sync_update")) {
-				data->sync_update =
-					json_object_get_boolean(val);
-			} else if (!strcmp(key, "reset_at_init")) {
-				data->reset_at_init =
-					json_object_get_boolean(val);
-			} else {
-				log_warn("parport_dac: unknown param \"%s\"",
-					key);
-			}
-		}
-	}
+	struct param_vals vals = {
+		.ref_external = -1, .sdo_invert = -1, .fault_check = -1,
+	};
+	if (load_hw_file(data, self->params, &vals)) return -1;
+	if (self->params && apply_params(data, self->params, &vals)) return -1;
 
 	bool dual = is_dual(data);
 	int max_channel = 3;
@@ -1860,7 +1957,7 @@ int parport_dac_init(struct aylp_device *self)
 			return -1;
 		}
 		if (data->sync_bit < 0) data->sync_bit = 1;
-		size_t lanes = lanes_val ? val_count(lanes_val) : 2;
+		size_t lanes = vals.lanes_val ? val_count(vals.lanes_val) : 2;
 		if (lanes < 1 || lanes > AYLP_PARPORT_MAX_LANES) {
 			log_error("parport_dac: lane_bits must have 1 to %d "
 				"entries", AYLP_PARPORT_MAX_LANES);
@@ -1868,7 +1965,7 @@ int parport_dac_init(struct aylp_device *self)
 		}
 		data->n_lanes = (int)lanes;
 		for (size_t l = 0; l < lanes; l++) {
-			int bit = val_int_at(lanes_val, l, 2 + (int)l);
+			int bit = val_int_at(vals.lanes_val, l, 2 + (int)l);
 			bool clash = bit < 0 || bit > 7
 				|| bit == data->sclk_bit
 				|| bit == data->sync_bit;
@@ -1895,7 +1992,7 @@ int parport_dac_init(struct aylp_device *self)
 			return -1;
 		}
 	} else {
-		if (lanes_val || fault_check > 0) {
+		if (vals.lanes_val || vals.fault_check > 0) {
 			log_error("parport_dac: lane_bits and fault_check need "
 				"board \"dual_dac81401\"");
 			return -1;
@@ -1903,22 +2000,24 @@ int parport_dac_init(struct aylp_device *self)
 		if (data->sdin_bit < 0) data->sdin_bit = 1;
 		if (data->sync_bit < 0) data->sync_bit = 2;
 	}
-	if (ref_external >= 0 && data->link != AYLP_PARPORT_LINK_SPI) {
+	if (vals.ref_external >= 0 && data->link != AYLP_PARPORT_LINK_SPI) {
 		log_error("parport_dac: reference is only meaningful on the "
 			"spi link; the pico bridge owns the DAC's init");
 		return -1;
 	}
-	data->ref_external = ref_external < 0 ? dual : ref_external;
-	data->sdo_invert = sdo_invert < 0 ? dual : sdo_invert;
-	data->fault_check = fault_check < 0 ? dual && data->crc : fault_check;
+	data->ref_external = vals.ref_external < 0 ? dual : vals.ref_external;
+	data->sdo_invert = vals.sdo_invert < 0 ? dual : vals.sdo_invert;
+	data->fault_check = vals.fault_check < 0 ? dual && data->crc
+		: vals.fault_check;
 
 	// expand the per-channel params; the number of outputs is the longest
 	// array given, and scalars are broadcast to every channel
-	size_t n = val_count(ch_val);
+	size_t n = val_count(vals.ch_val);
 	size_t counts[] = {
-		val_count(idx_val), val_count(scale_val), val_count(offset_val),
-		val_count(delay_val), val_count(range_val),
-		val_count(range_max_val)
+		val_count(vals.idx_val), val_count(vals.scale_val),
+		val_count(vals.offset_val),
+		val_count(vals.delay_val), val_count(vals.range_val),
+		val_count(vals.range_max_val)
 	};
 	for (size_t k = 0; k < sizeof counts / sizeof counts[0]; k++)
 		if (counts[k] > n) n = counts[k];
@@ -1939,27 +2038,27 @@ int parport_dac_init(struct aylp_device *self)
 	data->range_max_idx = xcalloc(n, sizeof *data->range_max_idx);
 	data->shrink_count  = xcalloc(n, sizeof *data->shrink_count);
 	for (size_t i = 0; i < n; i++) {
-		data->channels[i] = val_int_at(ch_val, i, 0);
+		data->channels[i] = val_int_at(vals.ch_val, i, 0);
 		if (data->channels[i] < 0 || data->channels[i] > max_channel) {
 			log_error("parport_dac: channel must be 0-%d (%s)",
 				max_channel, dual ? "an index into lane_bits"
 				: "0=DACA .. 3=DACD");
 			return -1;
 		}
-		data->indices[i] = val_int_at(idx_val, i, 0);
+		data->indices[i] = val_int_at(vals.idx_val, i, 0);
 		if (data->indices[i] < 0) {
 			log_error("parport_dac: index must be >= 0");
 			return -1;
 		}
-		data->scales[i]  = val_dbl_at(scale_val, i, 1.0);
-		data->offsets[i] = val_dbl_at(offset_val, i, 0.0);
-		data->start_delays[i] = val_dbl_at(delay_val, i, 0.0);
+		data->scales[i]  = val_dbl_at(vals.scale_val, i, 1.0);
+		data->offsets[i] = val_dbl_at(vals.offset_val, i, 0.0);
+		data->start_delays[i] = val_dbl_at(vals.delay_val, i, 0.0);
 		if (data->start_delays[i] < 0.0) {
 			log_error("parport_dac: start_delay must be >= 0");
 			return -1;
 		}
 		if (data->start_delays[i] > 0.0) data->has_start_delay = true;
-		const char *rname = val_str_at(range_val, i, "0-10");
+		const char *rname = val_str_at(vals.range_val, i, "0-10");
 		const struct dac_range *r = dac_find_range(rname);
 		if (!r) {
 			log_error("parport_dac: unknown range \"%s\" (try "
@@ -1973,7 +2072,7 @@ int parport_dac_init(struct aylp_device *self)
 		data->range_idx[i] = (int)(r - dac_ranges);
 		data->range_base_idx[i] = data->range_idx[i];
 		// range_max defaults to `range` itself, i.e. auto-ranging off
-		const char *rmax = val_str_at(range_max_val, i, rname);
+		const char *rmax = val_str_at(vals.range_max_val, i, rname);
 		int mi = dac_find_range_index(rmax);
 		if (mi < 0) {
 			log_error("parport_dac: unknown range_max \"%s\"",
@@ -2327,6 +2426,7 @@ int parport_dac_fini(struct aylp_device *self)
 		if (data->pp_claimed) ioctl(data->pp_fd, PPRELEASE);
 		close(data->pp_fd);
 	}
+	if (data->hw_file) json_object_put(data->hw_file);
 	if (data->pci) xfree(data->pci);
 	if (data->port) xfree(data->port);
 	if (data->channels) xfree(data->channels);
